@@ -54,6 +54,19 @@ fun t(en: String, ar: String) = if (isAr) ar else en
 fun Context.dp(v: Int) = (v * resources.displayMetrics.density).toInt()
 fun Context.toast(s: String) = Toast.makeText(this, s, Toast.LENGTH_SHORT).show()
 
+fun View.applySafeInsets(includeIme: Boolean = false) {
+    val l = paddingLeft; val t = paddingTop; val r = paddingRight; val b = paddingBottom
+    setOnApplyWindowInsetsListener { v, insets ->
+        val mask = android.view.WindowInsets.Type.systemBars() or
+            android.view.WindowInsets.Type.displayCutout() or
+            (if (includeIme) android.view.WindowInsets.Type.ime() else 0)
+        val ins = insets.getInsets(mask)
+        v.setPadding(l + ins.left, t + ins.top, r + ins.right, b + ins.bottom)
+        insets
+    }
+    requestApplyInsets()
+}
+
 fun Context.label(s: CharSequence, size: Float = 15f, color: Int = C.TEXT, bold: Boolean = false) = TextView(this).apply {
     text = s; textSize = size; setTextColor(color)
     if (bold) typeface = Typeface.create("sans-serif-medium", Typeface.NORMAL)

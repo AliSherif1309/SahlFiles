@@ -150,11 +150,13 @@ class ShareActivity : Activity(), Lan.Events {
             "يعمل مع تطبيق LocalSend على ويندوز وماك ولينكس وآيفون وأندرويد. على نفس الواي فاي فقط؛ لا يمر شيء عبر الإنترنت."), 12f, C.SUB)
             .apply { setPadding(dp(6), dp(14), dp(6), 0); gravity = Gravity.CENTER })
 
-        setContentView(LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar(t("Sahl Share", "سهل للمشاركة"), true))
             addView(ScrollView(this@ShareActivity).apply { addView(col) }, lp(h = 0, weight = 1f))
-        })
+        }
+        setContentView(root)
+        root.applySafeInsets()
         refreshMe(); refreshSend()
     }
 

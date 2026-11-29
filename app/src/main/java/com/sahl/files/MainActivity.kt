@@ -132,6 +132,7 @@ class MainActivity : Activity() {
             }, lp(WRAP_CONTENT))
         }
         setContentView(box)
+        box.applySafeInsets()
     }
 
     // ------------------------------------------------------------------ layout
@@ -250,6 +251,7 @@ class MainActivity : Activity() {
         rootView.addView(nav, lp().margins(this, 10, 0, 10, 10))
 
         setContentView(rootView)
+        rootView.applySafeInsets(includeIme = true)
         refreshBars()
     }
 

@@ -84,10 +84,12 @@ class ViewerActivity : Activity() {
             })
         }
         body = FrameLayout(this)
-        setContentView(LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(bar); addView(body, lp(h = 0, weight = 1f))
-        })
+        }
+        setContentView(root)
+        root.applySafeInsets()
         show(file)
     }
 

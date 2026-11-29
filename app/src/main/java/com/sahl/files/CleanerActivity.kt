@@ -67,6 +67,7 @@ class CleanerActivity : Activity() {
         bar.addView(cleanBtn, lp(0, WRAP_CONTENT, 1f))
         root.addView(bar)
         setContentView(root)
+        root.applySafeInsets()
         update()
         scan()
     }
