@@ -64,11 +64,13 @@ class VaultActivity : Activity() {
             addView(label(text, 14f, C.SUB).apply { gravity = Gravity.CENTER }, lp().margins(this@VaultActivity, tp = 8, b = 20))
             buttons.forEach { addView(it, lp(WRAP_CONTENT).margins(this@VaultActivity, b = 10)) }
         }
-        setContentView(LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar(t("Vault", "الخزنة"), true))
             addView(box, lp(h = 0, weight = 1f))
-        })
+        }
+        setContentView(root)
+        root.applySafeInsets()
     }
 
     private fun setupScreen() = page("🔒", t("Your private Vault", "خزنتك الخاصة"),
@@ -171,6 +173,7 @@ class VaultActivity : Activity() {
         root.addView(listView, lp(h = 0, weight = 1f))
         root.addView(button(t("＋  Add files", "＋  إضافة ملفات")) { pick() }, lp().margins(this, 16, 6, 16, 14))
         setContentView(root)
+        root.applySafeInsets(includeIme = true)
         reload()
         if (pendingAdd.isNotEmpty()) { val p = pendingAdd; pendingAdd = emptyList(); addPaths(p) }
     }

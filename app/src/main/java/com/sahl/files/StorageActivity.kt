@@ -47,11 +47,13 @@ class StorageActivity : Activity() {
         col = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, dp(14), dp(20)) }
         status = label(t("Measuring your storage…", "جارٍ قياس المساحة…"), 14f, C.SUB).apply { setPadding(dp(4), 0, dp(4), dp(10)) }
         col.addView(status)
-        setContentView(LinearLayout(this).apply {
+        val root = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(topBar(t("Storage map", "خريطة المساحة"), true))
             addView(ScrollView(this@StorageActivity).apply { addView(col) }, lp(h = 0, weight = 1f))
-        })
+        }
+        setContentView(root)
+        root.applySafeInsets()
         scan()
     }
 
