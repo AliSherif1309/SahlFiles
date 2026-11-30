@@ -92,10 +92,20 @@ object Lan {
         }.socketFactory
     }
 
+    private fun isPrivateLanHost(host: String): Boolean = try {
+        val addr = InetAddress.getByName(host)
+        addr.isSiteLocalAddress || addr.isLinkLocalAddress || addr.isLoopbackAddress
+    } catch (_: Exception) { false }
+
     /** Only used for private-network (192.168 / 10 / 172.16) addresses of LocalSend devices. */
     private fun connect(url: String, method: String, timeout: Int = 5000): HttpURLConnection {
-        val con = URL(url).openConnection() as HttpURLConnection
-        if (con is HttpsURLConnection) { con.sslSocketFactory = lanSsl; con.setHostnameVerifier { _, _ -> true } }
+        val u = URL(url)
+        val con = u.openConnection() as HttpURLConnection
+        if (con is HttpsURLConnection) {
+            if (!isPrivateLanHost(u.host)) throw SecurityException("Refusing self-signed TLS for non-LAN host: ${u.host}")
+            con.sslSocketFactory = lanSsl
+            con.setHostnameVerifier { _, _ -> true }
+        }
         con.requestMethod = method; con.connectTimeout = timeout; con.readTimeout = timeout
         return con
     }
@@ -132,6 +142,7 @@ object Lan {
 
     class Discovery(private val c: Context) {
         @Volatile private var sock: MulticastSocket? = null
+        @Volatile private var stopped = false
         private val pool = Executors.newCachedThreadPool()
 
         fun start() {
@@ -141,31 +152,54 @@ object Lan {
                     s.joinGroup(InetAddress.getByName(GROUP))
                     announce()
                     val buf = ByteArray(8192)
-                    while (!s.isClosed) {
+                    while (!stopped && !s.isClosed) {
                         val pk = DatagramPacket(buf, buf.size); s.receive(pk)
                         val j = runCatching { JSONObject(String(pk.data, 0, pk.length)) }.getOrNull() ?: continue
                         val ip = pk.address.hostAddress ?: continue
                         val peer = addPeer(c, j, ip) ?: continue
-                        if (j.optBoolean("announce", j.optBoolean("announcement", false))) pool.execute {
-                            // answer over HTTP (LocalSend v2); fall back to a multicast reply
-                            val ok = try { postJson(peer.url("/api/localsend/v2/register"), info(c), 3000).first == 200 } catch (_: Exception) { false }
-                            if (!ok) send(info(c, false))
+                        if (j.optBoolean("announce", j.optBoolean("announcement", false)) && !stopped) {
+                            try {
+                                pool.execute {
+                                    if (stopped) return@execute
+                                    // answer over HTTP (LocalSend v2); fall back to a multicast reply
+                                    val ok = try { postJson(peer.url("/api/localsend/v2/register"), info(c), 3000).first == 200 } catch (_: Exception) { false }
+                                    if (!ok && !stopped) send(info(c, false))
+                                }
+                            } catch (_: java.util.concurrent.RejectedExecutionException) {}
                         }
                     }
                 } catch (_: Exception) {}
             }.start()
         }
 
-        fun announce() = pool.execute { repeat(3) { send(info(c, true)); Thread.sleep(500) } }
+        fun announce() {
+            if (stopped) return
+            try {
+                pool.execute {
+                    try {
+                        repeat(3) {
+                            if (stopped || Thread.currentThread().isInterrupted) return@execute
+                            send(info(c, true))
+                            Thread.sleep(500)
+                        }
+                    } catch (_: InterruptedException) {}
+                }
+            } catch (_: java.util.concurrent.RejectedExecutionException) {}
+        }
 
         private fun send(j: JSONObject) {
+            if (stopped) return
             try {
                 val d = j.toString().toByteArray()
                 sock?.send(DatagramPacket(d, d.size, InetAddress.getByName(GROUP), PORT))
             } catch (_: Exception) {}
         }
 
-        fun stop() { try { sock?.close() } catch (_: Exception) {}; pool.shutdownNow() }
+        fun stop() {
+            stopped = true
+            try { sock?.close() } catch (_: Exception) {}
+            pool.shutdownNow()
+        }
     }
 
     // ---------------------------------------------------------------- sending
@@ -271,6 +305,7 @@ object Lan {
         val code: String = String.format("%06d", SecureRandom().nextInt(1_000_000))
         @Volatile private var wrongCodes = 0
         @Volatile var webShare: List<Item> = emptyList()       // files offered to the browser page
+        @Volatile var sharedClip: String = ""                 // clipboard text shared with browser page
 
         private class Session(val id: String, val from: String, val files: Map<String, Pair<String, String>>, var total: Long) { // fileId -> (name, token)
             var done = 0L; var count = 0; var left = files.size
@@ -342,6 +377,7 @@ object Lan {
                     r.path == "/web/list" -> webList(r, out)
                     r.path == "/web/dl" -> webDownload(r, out)
                     r.path == "/web/up" -> webUpload(r, out)
+                    r.path == "/web/clip" -> webClip(r, out)
                     r.path == "/fs/info" -> fsInfo(r, out)
                     r.path == "/fs/ls" -> fsList(r, out)
                     r.path == "/fs/get" -> fsGet(r, out)
@@ -553,6 +589,48 @@ object Lan {
             ev.received(f); ev.finished(1, t("Browser", "المتصفح"))
             reply(out, 200, "text/plain", "ok".toByteArray())
         }
+
+        private fun webClip(r: Req, out: OutputStream) {
+            if (!codeOk(r, out)) return
+            if (r.method == "POST") {
+                val txt = r.body.readBytes().toString(Charsets.UTF_8).trim()
+                if (txt.isNotEmpty()) {
+                    sharedClip = txt
+                    ev.message(t("Browser", "المتصفح"), txt)
+                }
+                reply(out, 200, "text/plain", "ok".toByteArray())
+            } else {
+                json(out, 200, JSONObject().put("text", sharedClip))
+            }
+        }
+    }
+
+    // ---------------------------------------------------------------- transfer history
+
+    class HistoryItem(val dir: String, val peer: String, val summary: String, val size: Long, val at: Long, val path: String)
+
+    @Synchronized
+    fun recordHistory(c: Context, dir: String, peer: String, summary: String, size: Long, path: String = "") {
+        val p = c.getSharedPreferences("share", 0)
+        val arr = try { org.json.JSONArray(p.getString("history", "[]")) } catch (_: Exception) { org.json.JSONArray() }
+        val next = org.json.JSONArray()
+        next.put(JSONObject().put("dir", dir).put("peer", peer).put("summary", summary)
+            .put("size", size).put("at", System.currentTimeMillis()).put("path", path))
+        for (i in 0 until minOf(arr.length(), 29)) next.put(arr.getJSONObject(i))
+        p.edit().putString("history", next.toString()).apply()
+    }
+
+    fun history(c: Context): List<HistoryItem> = try {
+        val arr = org.json.JSONArray(c.getSharedPreferences("share", 0).getString("history", "[]"))
+        (0 until arr.length()).mapNotNull { i ->
+            val o = arr.optJSONObject(i) ?: return@mapNotNull null
+            HistoryItem(o.optString("dir"), o.optString("peer"), o.optString("summary"),
+                o.optLong("size"), o.optLong("at"), o.optString("path"))
+        }
+    } catch (_: Exception) { emptyList() }
+
+    fun clearHistory(c: Context) {
+        c.getSharedPreferences("share", 0).edit().remove("history").apply()
     }
 
     // ---------------------------------------------------------------- browser file manager (like PlainApp)

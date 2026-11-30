@@ -89,7 +89,7 @@ class ViewerActivity : Activity() {
             addView(bar); addView(body, lp(h = 0, weight = 1f))
         }
         setContentView(root)
-        root.applySafeInsets()
+        root.applySafeInsets(includeIme = true)
         show(file)
     }
 
@@ -126,8 +126,11 @@ class ViewerActivity : Activity() {
             if (f.extension.equals("json", true)) s = try {
                 val tr = s.trim(); if (tr.startsWith("[")) JSONArray(tr).toString(2) else JSONObject(tr).toString(2)
             } catch (_: Exception) { s }
+            val raw = String(bytes, Charsets.UTF_8).let { r ->
+                if (s == r || !f.extension.equals("json", true)) s else r
+            }
             val cut = f.length() > limit
-            main.post { if (!isFinishing) { if (intent.getBooleanExtra("edit", false) && !cut) { intent.removeExtra("edit"); editText(s) } else drawText(s, cut) } }
+            main.post { if (!isFinishing) { if (intent.getBooleanExtra("edit", false) && !cut) { intent.removeExtra("edit"); editText(raw) } else drawText(s, raw, cut) } }
         }.start()
     }
 
@@ -137,14 +140,29 @@ class ViewerActivity : Activity() {
         return if (off == n) b else b.copyOf(off)
     }
 
-    private fun drawText(s: String, cut: Boolean) {
+    private fun drawText(s: String, raw: String = s, cut: Boolean, mdPreview: Boolean = false) {
         body.removeAllViews()
-        val code = file.extension.lowercase() !in setOf("txt", "md", "markdown", "srt", "vtt", "nfo", "")
+        val ext = file.extension.lowercase()
+        val isMd = ext == "md" || ext == "markdown"
+        val code = ext !in setOf("txt", "md", "markdown", "srt", "vtt", "nfo", "")
+
+        if (isMd && mdPreview) {
+            val w = web()
+            w.loadDataWithBaseURL(null, mdToHtml(s), "text/html", "utf-8", null)
+            body.addView(w, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+            body.addView(TextView(this).apply {
+                text = t("Source", "المصدر"); textSize = 12f; setTextColor(Color.WHITE)
+                setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
+                setOnClickListener { drawText(s, raw, cut, false) }
+            }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
+            return
+        }
+
         val tv = TextView(this).apply {
             text = s; textSize = if (code) 13f else 16f; setTextColor(C.TEXT); setTextIsSelectable(true)
             typeface = if (code) Typeface.MONOSPACE else Typeface.DEFAULT
             setLineSpacing(0f, if (code) 1.1f else 1.35f)
-            setPadding(dp(16), dp(12), dp(16), dp(40))
+            setPadding(dp(16), dp(12), dp(16), dp(64))
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG
         }
         val col = LinearLayout(this).apply {
@@ -154,23 +172,131 @@ class ViewerActivity : Activity() {
         }
         val scroll = ScrollView(this)
         if (wrap) scroll.addView(col) else scroll.addView(HorizontalScrollView(this).apply { addView(col) })
-        body.addView(scroll)
-        // edit (files up to 2 MB)
-        if (!cut) body.addView(TextView(this).apply {
+
+        val searchEt = android.widget.EditText(this).apply {
+            hint = t("Find in file…", "بحث في الملف…"); textSize = 14f; setTextColor(C.TEXT); setHintTextColor(C.SUB); isSingleLine = true
+        }
+        val matchTv = label("", 12f, C.SUB).apply { setPadding(dp(6), 0, dp(6), 0) }
+        val hits = ArrayList<Int>()
+        var hitIdx = 0
+        fun applySearch(jump: Boolean = false) {
+            val q = searchEt.text.toString()
+            hits.clear()
+            if (q.isEmpty()) { tv.text = s; matchTv.text = ""; return }
+            var idx = s.indexOf(q, ignoreCase = true)
+            while (idx >= 0) {
+                hits.add(idx)
+                idx = s.indexOf(q, idx + q.length.coerceAtLeast(1), ignoreCase = true)
+                if (hits.size >= 500) break
+            }
+            if (hits.isEmpty()) { tv.text = s; matchTv.text = "0/0"; return }
+            hitIdx = ((hitIdx % hits.size) + hits.size) % hits.size
+            val sp = android.text.SpannableString(s)
+            for ((i, pos) in hits.withIndex()) {
+                val color = if (i == hitIdx) 0xFFC9A227.toInt() else 0x55C9A227
+                sp.setSpan(android.text.style.BackgroundColorSpan(color), pos, pos + q.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+            tv.text = sp
+            matchTv.text = "${hitIdx + 1}/${hits.size}"
+            if (jump) {
+                val pos = hits[hitIdx]
+                tv.post {
+                    val ly = tv.layout ?: return@post
+                    val y = ly.getLineTop(ly.getLineForOffset(pos))
+                    scroll.smoothScrollTo(0, (y - dp(40)).coerceAtLeast(0))
+                }
+            }
+        }
+        searchEt.addTextChangedListener(object : android.text.TextWatcher {
+            override fun beforeTextChanged(p0: CharSequence?, p1: Int, p2: Int, p3: Int) {}
+            override fun onTextChanged(p0: CharSequence?, p1: Int, p2: Int, p3: Int) {}
+            override fun afterTextChanged(p0: android.text.Editable?) { hitIdx = 0; applySearch(true) }
+        })
+        val searchBar = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            setBackgroundColor(C.CARD); setPadding(dp(10), dp(4), dp(10), dp(4))
+            addView(searchEt, lp(0, WRAP_CONTENT, 1f))
+            addView(matchTv)
+            addView(iconBtn("‹") { if (hits.isNotEmpty()) { hitIdx--; applySearch(true) } })
+            addView(iconBtn("›") { if (hits.isNotEmpty()) { hitIdx++; applySearch(true) } })
+            addView(iconBtn("✕") { searchEt.setText(""); gone(true) })
+            gone(true)
+        }
+
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            addView(searchBar)
+            addView(scroll, lp(MATCH_PARENT, 0, 1f))
+        }
+        body.addView(container, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+
+        val fabRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+        }
+        fabRow.addView(TextView(this).apply {
+            text = "🔍"; textSize = 14f; setTextColor(Color.WHITE)
+            setPadding(dp(12), dp(8), dp(12), dp(8)); background = round(C.GREEN, 18)
+            setOnClickListener {
+                searchBar.gone(searchBar.visibility == View.VISIBLE)
+                if (searchBar.visibility == View.VISIBLE) searchEt.requestFocus()
+            }
+        }, lp(WRAP_CONTENT).margins(this, r = 8))
+        if (!cut) fabRow.addView(TextView(this).apply {
             text = t("✎ Edit", "✎ تعديل"); textSize = 13f; setTextColor(Color.WHITE)
-            setPadding(dp(16), dp(9), dp(16), dp(9)); background = round(C.GREEN, 18)
-            setOnClickListener { editText(s) }
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.START).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
-        // wrap toggle for code / logs
-        if (code) body.addView(TextView(this).apply {
+            setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
+            setOnClickListener { editText(raw) }
+        }, lp(WRAP_CONTENT).margins(this, r = 8))
+        if (isMd) fabRow.addView(TextView(this).apply {
+            text = t("Preview", "معاينة"); textSize = 13f; setTextColor(Color.WHITE)
+            setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GOLD, 18)
+            setOnClickListener { drawText(s, raw, cut, true) }
+        }, lp(WRAP_CONTENT).margins(this, r = 8))
+        if (code) fabRow.addView(TextView(this).apply {
             text = if (wrap) t("No wrap", "بدون التفاف") else t("Wrap", "التفاف"); textSize = 12f; setTextColor(Color.WHITE)
             setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
-            setOnClickListener { wrap = !wrap; drawText(s, cut) }
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
+            setOnClickListener { wrap = !wrap; drawText(s, raw, cut, false) }
+        })
+        body.addView(fabRow, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
+    }
+
+    private fun mdToHtml(md: String): String {
+        val bg = if (C.night) "#0B1512" else "#F6F4EE"
+        val fg = if (C.night) "#EDEBE3" else "#1B2420"
+        val card = if (C.night) "#15241F" else "#FFFFFF"
+        fun esc(x: String) = x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+        fun inline(x: String) = esc(x)
+            .replace(Regex("`([^`]+)`"), "<code>$1</code>")
+            .replace(Regex("\\*\\*([^*]+)\\*\\*"), "<b>$1</b>")
+            .replace(Regex("\\*([^*]+)\\*"), "<i>$1</i>")
+        val sb = StringBuilder("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>" +
+            "body{background:$bg;color:$fg;font:16px/1.6 system-ui,sans-serif;padding:16px;margin:0}" +
+            "code,pre{background:$card;border-radius:6px;padding:2px 6px;font-family:monospace;font-size:14px}" +
+            "pre{padding:12px;overflow:auto}h1,h2,h3{color:#0E6B4E;margin:16px 0 6px}blockquote{border-left:3px solid #C9A227;margin:8px 0;padding-left:12px;opacity:.85}" +
+            "</style></head><body>")
+        var inCode = false
+        for (line in md.lines()) {
+            if (line.trimStart().startsWith("```")) {
+                sb.append(if (inCode) "</pre>" else "<pre>"); inCode = !inCode; continue
+            }
+            if (inCode) { sb.append(esc(line)).append("\n"); continue }
+            when {
+                line.startsWith("### ") -> sb.append("<h3>").append(inline(line.drop(4))).append("</h3>")
+                line.startsWith("## ") -> sb.append("<h2>").append(inline(line.drop(3))).append("</h2>")
+                line.startsWith("# ") -> sb.append("<h1>").append(inline(line.drop(2))).append("</h1>")
+                line.startsWith("> ") -> sb.append("<blockquote>").append(inline(line.drop(2))).append("</blockquote>")
+                line.trimStart().startsWith("- ") || line.trimStart().startsWith("* ") ->
+                    sb.append("<div>• ").append(inline(line.trimStart().drop(2))).append("</div>")
+                line.isBlank() -> sb.append("<br>")
+                else -> sb.append("<p>").append(inline(line)).append("</p>")
+            }
+        }
+        if (inCode) sb.append("</pre>")
+        return sb.append("</body></html>").toString()
     }
 
     private fun editText(original: String) {
         body.removeAllViews()
+        val isJson = file.extension.equals("json", true)
         val code = file.extension.lowercase() !in setOf("txt", "md", "markdown", "srt", "vtt", "nfo", "")
         val ed = android.widget.EditText(this).apply {
             setText(original); textSize = if (code) 13f else 16f; setTextColor(C.TEXT)
@@ -184,17 +310,26 @@ class ViewerActivity : Activity() {
         body.addView(ed, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
+            if (isJson) {
+                addView(button(t("Format", "تنسيق"), false) {
+                    val tr = ed.text.toString().trim()
+                    try {
+                        val fmt = if (tr.startsWith("[")) JSONArray(tr).toString(2) else JSONObject(tr).toString(2)
+                        ed.setText(fmt)
+                    } catch (_: Exception) { toast(t("Invalid JSON", "JSON غير صالح")) }
+                }, lp(WRAP_CONTENT).margins(this@ViewerActivity, r = 8))
+            }
             addView(button(t("Cancel", "إلغاء"), false) {
-                if (ed.text.toString() == original) drawText(original, false)
-                else confirm(t("Discard changes?", "تجاهل التعديلات؟"), "", t("Discard", "تجاهل")) { drawText(original, false) }
-            }, lp(WRAP_CONTENT).margins(this@ViewerActivity, r = 10))
+                if (ed.text.toString() == original) drawText(original, original, false)
+                else confirm(t("Discard changes?", "تجاهل التعديلات؟"), "", t("Discard", "تجاهل")) { drawText(original, original, false) }
+            }, lp(WRAP_CONTENT).margins(this@ViewerActivity, r = 8))
             addView(button(t("Save", "حفظ")) {
                 val txt = ed.text.toString()
                 try {
                     val tmp = File(file.parentFile, "." + file.name + ".saving")
                     tmp.writeText(txt, Charsets.UTF_8)
                     if (!tmp.renameTo(file)) { file.writeText(txt, Charsets.UTF_8); tmp.delete() }
-                    toast(t("Saved ✓", "تم الحفظ ✓")); drawText(txt, false)
+                    toast(t("Saved ✓", "تم الحفظ ✓")); drawText(txt, txt, false)
                 } catch (e: Exception) { toast(t("Could not save here", "تعذّر الحفظ هنا")) }
             })
         }

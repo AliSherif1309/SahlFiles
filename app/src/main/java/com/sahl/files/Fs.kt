@@ -8,7 +8,11 @@ import android.net.Uri
 import android.os.Environment
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
+import org.json.JSONArray
+import org.json.JSONObject
 import java.io.File
+
+enum class ConflictAction { OVERWRITE, SKIP, KEEP_BOTH, CANCEL }
 
 object Fs {
     val root: File get() = Environment.getExternalStorageDirectory()
@@ -83,29 +87,166 @@ object Fs {
     fun sizeOf(f: File): Long = if (f.isDirectory) (f.listFiles() ?: emptyArray()).sumOf { sizeOf(it) } else f.length()
     fun countIn(f: File): Int = if (f.isDirectory) (f.listFiles() ?: emptyArray()).sumOf { countIn(it) } else 1
 
-    /** Copies (or moves) [src] into [dstDir]. [tick] gets the file name and bytes done so far. */
-    fun transfer(src: List<File>, dstDir: File, move: Boolean, tick: (String, Long) -> Unit): Boolean {
-        var ok = true; var done = 0L
+    /** Copies [src] to [dst] with size verification, pause/cancel support, and byte progress. */
+    fun copyVerified(
+        src: File,
+        dst: File,
+        isCancelled: () -> Boolean = { false },
+        waitIfPaused: () -> Unit = {},
+        onBytes: (Long) -> Unit = {}
+    ): Boolean {
         val buf = ByteArray(512 * 1024)
-        fun copyFile(a: File, b: File) {
-            a.inputStream().use { i -> b.outputStream().use { o ->
-                while (true) { val n = i.read(buf); if (n < 0) break; o.write(buf, 0, n); done += n; tick(a.name, done) }
-            } }
-            b.setLastModified(a.lastModified())
-        }
-        fun copyAny(a: File, b: File) {
-            if (a.isDirectory) { b.mkdirs(); (a.listFiles() ?: emptyArray()).forEach { copyAny(it, File(b, it.name)) } } else copyFile(a, b)
-        }
-        for (s in src) {
+        fun copyFile(a: File, b: File): Boolean {
+            if (isCancelled()) return false
+            b.parentFile?.mkdirs()
+            var copied = 0L
             try {
-                if (dstDir.absolutePath == s.absolutePath || dstDir.absolutePath.startsWith(s.absolutePath + "/")) { ok = false; continue }
-                val target = freeName(dstDir, s.name)
-                if (move && s.renameTo(target)) continue          // same storage: instant
-                copyAny(s, target)
-                if (move) s.deleteRecursively()
-            } catch (e: Exception) { ok = false }
+                a.inputStream().use { i ->
+                    b.outputStream().use { o ->
+                        while (true) {
+                            waitIfPaused()
+                            if (isCancelled()) {
+                                try { o.close() } catch (_: Exception) {}
+                                b.delete()
+                                return false
+                            }
+                            val n = i.read(buf)
+                            if (n < 0) break
+                            o.write(buf, 0, n)
+                            copied += n
+                            onBytes(n.toLong())
+                        }
+                    }
+                }
+                if (isCancelled() || !b.exists() || b.length() != a.length()) {
+                    b.delete()
+                    return false
+                }
+                b.setLastModified(a.lastModified())
+                return true
+            } catch (_: Exception) {
+                b.delete()
+                return false
+            }
         }
-        return ok
+        fun copyDir(a: File, b: File): Boolean {
+            if (isCancelled()) return false
+            if (!b.exists() && !b.mkdirs()) return false
+            var allOk = true
+            for (c in a.listFiles() ?: emptyArray()) {
+                if (isCancelled()) return false
+                val childOk = if (c.isDirectory) copyDir(c, File(b, c.name)) else copyFile(c, File(b, c.name))
+                if (!childOk) allOk = false
+            }
+            return allOk && !isCancelled()
+        }
+        return if (src.isDirectory) copyDir(src, dst) else copyFile(src, dst)
+    }
+
+    /** Copies (or moves) [src] into [dstDir]. [tick] gets the file name and bytes done so far. */
+    fun transfer(
+        src: List<File>,
+        dstDir: File,
+        move: Boolean,
+        isCancelled: () -> Boolean = { false },
+        waitIfPaused: () -> Unit = {},
+        conflictResolver: ((src: File, existingTarget: File) -> ConflictAction)? = null,
+        tick: (String, Long) -> Unit
+    ): Boolean {
+        var ok = true
+        var done = 0L
+        val buf = ByteArray(512 * 1024)
+
+        fun copyFileVerified(a: File, b: File, deleteSrc: Boolean): Boolean {
+            if (isCancelled()) return false
+            b.parentFile?.mkdirs()
+            try {
+                a.inputStream().use { i ->
+                    b.outputStream().use { o ->
+                        while (true) {
+                            waitIfPaused()
+                            if (isCancelled()) {
+                                try { o.close() } catch (_: Exception) {}
+                                b.delete()
+                                return false
+                            }
+                            val n = i.read(buf)
+                            if (n < 0) break
+                            o.write(buf, 0, n)
+                            done += n
+                            tick(a.name, done)
+                        }
+                    }
+                }
+                if (isCancelled() || !b.exists() || b.length() != a.length()) {
+                    b.delete()
+                    return false
+                }
+                b.setLastModified(a.lastModified())
+                if (deleteSrc) a.delete()
+                return true
+            } catch (_: Exception) {
+                b.delete()
+                return false
+            }
+        }
+
+        fun copyAny(a: File, b: File, deleteSrc: Boolean): Boolean {
+            if (isCancelled()) return false
+            if (a.isDirectory) {
+                if (!b.exists() && !b.mkdirs()) return false
+                var allOk = true
+                for (child in a.listFiles() ?: emptyArray()) {
+                    if (isCancelled()) return false
+                    if (!copyAny(child, File(b, child.name), deleteSrc)) allOk = false
+                }
+                if (deleteSrc && allOk && !isCancelled() && (a.listFiles()?.isEmpty() != false)) {
+                    a.delete()
+                }
+                return allOk && !isCancelled()
+            }
+            return copyFileVerified(a, b, deleteSrc)
+        }
+
+        for (s in src) {
+            if (isCancelled()) return false
+            try {
+                if (dstDir.absolutePath == s.absolutePath || dstDir.absolutePath.startsWith(s.absolutePath + "/")) {
+                    ok = false
+                    continue
+                }
+                val existing = File(dstDir, s.name)
+                val target: File = if (existing.exists()) {
+                    if (conflictResolver != null) {
+                        when (conflictResolver(s, existing)) {
+                            ConflictAction.SKIP -> continue
+                            ConflictAction.CANCEL -> return false
+                            ConflictAction.KEEP_BOTH -> freeName(dstDir, s.name)
+                            ConflictAction.OVERWRITE -> {
+                                if (s.absolutePath == existing.absolutePath) continue
+                                if (existing.isDirectory != s.isDirectory || !s.isDirectory) {
+                                    existing.deleteRecursively()
+                                }
+                                existing
+                            }
+                        }
+                    } else {
+                        freeName(dstDir, s.name)
+                    }
+                } else {
+                    existing
+                }
+                if (move && !target.exists() && s.renameTo(target)) {
+                    done += sizeOf(target)
+                    tick(target.name, done)
+                    continue
+                }
+                if (!copyAny(s, target, move)) ok = false
+            } catch (_: Exception) {
+                ok = false
+            }
+        }
+        return ok && !isCancelled()
     }
 
     /** Every file under [f], with its path relative to f's parent ("Folder/sub/x.jpg"). */
@@ -119,6 +260,7 @@ object Fs {
 object Trash {
     val dir: File get() = File(Fs.root, ".SahlFiles/Trash")
     private val index: File get() = File(dir, ".index")
+    private val lock = Any()
 
     class Item(val file: File, val from: String, val at: Long)
 
@@ -134,32 +276,87 @@ object Trash {
             val copied = Fs.transfer(listOf(f), tmp, true) { _, _ -> } && File(tmp, f.name).renameTo(target)
             tmp.deleteRecursively(); copied
         }
-        if (ok) index.appendText("${target.name}\t${f.absolutePath}\t$now\n")
+        if (ok) synchronized(lock) {
+            val all = readIndexUnsafe().toMutableList()
+            all.add(0, Item(target, f.absolutePath, now))
+            rewriteUnsafe(all)
+        }
         return ok
     }
 
-    fun items(): List<Item> {
+    private fun readIndexUnsafe(): List<Item> {
         if (!index.exists()) return emptyList()
-        return index.readLines().mapNotNull { l ->
-            val p = l.split('\t'); if (p.size < 3) return@mapNotNull null
-            val f = File(dir, p[0]); if (!f.exists()) null else Item(f, p[1], p[2].toLongOrNull() ?: 0)
-        }.sortedByDescending { it.at }
+        val raw = try { index.readText() } catch (_: Exception) { return emptyList() }
+        val trimmed = raw.trim()
+        if (trimmed.isEmpty()) return emptyList()
+        return if (trimmed.startsWith("[")) {
+            try {
+                val arr = JSONArray(trimmed)
+                (0 until arr.length()).mapNotNull { i ->
+                    val o = arr.optJSONObject(i) ?: return@mapNotNull null
+                    val name = o.optString("name")
+                    val from = o.optString("from")
+                    val at = o.optLong("at", 0L)
+                    if (name.isEmpty()) return@mapNotNull null
+                    val f = File(dir, name)
+                    if (!f.exists()) null else Item(f, from, at)
+                }.sortedByDescending { it.at }
+            } catch (_: Exception) { emptyList() }
+        } else {
+            // Legacy tab-delimited format fallback
+            raw.lines().mapNotNull { l ->
+                val p = l.split('\t')
+                if (p.size < 3) return@mapNotNull null
+                val f = File(dir, p[0])
+                if (!f.exists()) null else Item(f, p[1], p[2].toLongOrNull() ?: 0)
+            }.sortedByDescending { it.at }
+        }
     }
 
-    private fun rewrite(keep: List<Item>) {
-        ensure(); index.writeText(keep.joinToString("") { "${it.file.name}\t${it.from}\t${it.at}\n" })
+    fun items(): List<Item> = synchronized(lock) { readIndexUnsafe() }
+
+    private fun rewriteUnsafe(keep: List<Item>) {
+        ensure()
+        val arr = JSONArray()
+        keep.forEach {
+            arr.put(JSONObject().put("name", it.file.name).put("from", it.from).put("at", it.at))
+        }
+        val tmp = File(dir, ".index.tmp")
+        tmp.writeText(arr.toString())
+        if (!tmp.renameTo(index)) {
+            index.writeText(arr.toString())
+            tmp.delete()
+        }
     }
 
     fun restore(it: Item): Boolean {
         val orig = File(it.from); orig.parentFile?.mkdirs()
         val target = if (orig.exists()) Fs.freeName(orig.parentFile!!, orig.name) else orig
-        val ok = it.file.renameTo(target)
-        if (ok) rewrite(items().filter { x -> x.file != it.file })
+        var ok = it.file.renameTo(target)
+        if (!ok) {
+            if (Fs.copyVerified(it.file, target)) {
+                it.file.deleteRecursively()
+                ok = true
+            } else {
+                target.deleteRecursively()
+                ok = false
+            }
+        }
+        if (ok) synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { x -> x.file != it.file }) }
         return ok
     }
 
-    fun purge(it: Item) { it.file.deleteRecursively(); rewrite(items().filter { x -> x.file != it.file }) }
-    fun emptyAll() { items().forEach { it.file.deleteRecursively() }; rewrite(emptyList()) }
+    fun purge(it: Item) {
+        it.file.deleteRecursively()
+        synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { x -> x.file != it.file }) }
+    }
+
+    fun emptyAll() {
+        val all = synchronized(lock) { readIndexUnsafe() }
+        all.forEach { it.file.deleteRecursively() }
+        synchronized(lock) { rewriteUnsafe(emptyList()) }
+    }
+
     fun size() = items().sumOf { Fs.sizeOf(it.file) }
 
     /** Removes items older than [days]. */
@@ -168,6 +365,7 @@ object Trash {
         val all = items(); val old = all.filter { it.at < limit }
         if (old.isEmpty()) return
         old.forEach { it.file.deleteRecursively() }
-        rewrite(all - old.toSet())
+        val oldFiles = old.map { it.file }.toSet()
+        synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { it.file !in oldFiles }) }
     }
 }

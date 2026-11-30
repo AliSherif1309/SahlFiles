@@ -26,8 +26,11 @@ object Sh {
         val m = Shizuku::class.java.getDeclaredMethod("newProcess", Array<String>::class.java, Array<String>::class.java, String::class.java)
         m.isAccessible = true
         val p = m.invoke(null, arrayOf("sh", "-c", cmd), null, null) as java.lang.Process
-        val out = p.inputStream.bufferedReader().readText()
-        p.errorStream.bufferedReader().readText()
+        val errThread = Thread {
+            try { p.errorStream.bufferedReader().use { it.readText() } } catch (_: Throwable) {}
+        }.apply { isDaemon = true; start() }
+        val out = try { p.inputStream.bufferedReader().use { it.readText() } } catch (_: Throwable) { "" }
+        try { errThread.join(5000) } catch (_: InterruptedException) {}
         p.waitFor() to out
     } catch (e: Throwable) { -1 to "" }
 

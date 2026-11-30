@@ -118,17 +118,22 @@ object CleanEngine {
                 out.add(Found(LEFTOVER, d.absolutePath, Fs.sizeOf(d), true, d.name))
         }
         if (Sh.granted()) for (area in listOf("data", "obb")) {
+            if (stop()) return emptyList()
             val base = "$r/Android/$area"
             val names = Sh.run("ls -1 ${Sh.q(base)}").second.lines().map { it.trim() }.filter { it.isNotEmpty() }
-            for (name in names) if (pkgLike(name) && name !in installed && !excluded("$base/$name")) {
-                val kb = Sh.run("du -sk ${Sh.q("$base/$name")}").second.trim().substringBefore('\t').substringBefore(' ').toLongOrNull() ?: 0L
-                out.add(Found(LEFTOVER, "$base/$name", kb * 1024, true, "$name · Android/$area", shell = true))
+            for (name in names) {
+                if (stop()) return emptyList()
+                if (pkgLike(name) && name !in installed && !excluded("$base/$name")) {
+                    val kb = Sh.run("du -sk ${Sh.q("$base/$name")}").second.trim().substringBefore('\t').substringBefore(' ').toLongOrNull() ?: 0L
+                    out.add(Found(LEFTOVER, "$base/$name", kb * 1024, true, "$name · Android/$area", shell = true))
+                }
             }
         }
 
         // 2. junk + 3. rules
         status(t("Checking junk files…", "فحص الملفات غير المفيدة…"))
         for ((f, size) in files) {
+            if (stop()) return emptyList()
             val p = f.absolutePath; val name = f.name.lowercase(); val ext = f.extension.lowercase()
             val junk = when {
                 p.contains("/.thumbnails/") -> t("thumbnail cache", "مصغّرات مؤقتة")
@@ -154,13 +159,23 @@ object CleanEngine {
             val bySize = files.filter { it.second >= 64 * 1024 && !it.first.name.startsWith(".") && it.first.absolutePath !in taken }
                 .groupBy { it.second }.values.filter { it.size > 1 }
             for (group in bySize) {
-                if (stop()) break
-                for (g in group.map { it.first }.groupBy { quickHash(it) }.values.filter { it.size > 1 })
-                    for (same in g.groupBy { fullHash(it) }.values.filter { it.size > 1 }) {
+                if (stop()) return emptyList()
+                for (g in group.map { it.first }.groupBy { quickHash(it) }.values.filter { it.size > 1 }) {
+                    if (stop()) return emptyList()
+                    val hashed = HashMap<String, MutableList<File>>()
+                    for (f in g) {
+                        if (stop()) return emptyList()
+                        val h = fullHash(f, stop) { done, tot ->
+                            if (tot > 0) status(t("Hashing ${f.name} (${done * 100 / tot}%)…", "تجزئة ${f.name} (${done * 100 / tot}%)…"))
+                        } ?: return emptyList()
+                        hashed.getOrPut(h) { ArrayList() }.add(f)
+                    }
+                    for (same in hashed.values.filter { it.size > 1 }) {
                         val sorted = same.sortedBy { it.lastModified() }
                         sorted.forEachIndexed { i, f -> out.add(Found(DUP, f.absolutePath, f.length(), i > 0,
                             if (i == 0) t("original · kept", "الأصل · يُحتفظ به") else t("copy", "نسخة"))) }
                     }
+                }
             }
             // 5–7. large, installers, old downloads
             files.filter { it.second >= 100L * 1024 * 1024 }.sortedByDescending { it.second }.forEach { out.add(Found(LARGE, it.first.absolutePath, it.second, false)) }
@@ -186,9 +201,20 @@ object CleanEngine {
         md.digest().joinToString("") { "%02x".format(it) }
     } catch (_: Exception) { f.absolutePath }
 
-    private fun fullHash(f: File): String = try {
+    private fun fullHash(f: File, stop: () -> Boolean, onProgress: (Long, Long) -> Unit = { _, _ -> }): String? = try {
         val md = MessageDigest.getInstance("SHA-256"); val buf = ByteArray(512 * 1024)
-        f.inputStream().use { i -> while (true) { val n = i.read(buf); if (n < 0) break; md.update(buf, 0, n) } }
+        val total = f.length(); var done = 0L; var lastReport = 0L
+        f.inputStream().use { i ->
+            while (true) {
+                if (stop()) return null
+                val n = i.read(buf); if (n < 0) break
+                md.update(buf, 0, n); done += n
+                if (done - lastReport >= 8L * 1024 * 1024) {
+                    lastReport = done
+                    onProgress(done, total)
+                }
+            }
+        }
         md.digest().joinToString("") { "%02x".format(it) }
     } catch (_: Exception) { f.absolutePath }
 

@@ -7,17 +7,24 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.Color
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.Switch
 import android.widget.TextView
+import com.google.zxing.BarcodeFormat
+import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
+import java.text.DateFormat
+import java.util.Date
 
 /**
  * Sahl Share — replaces LocalSend. Sends to / receives from LocalSend on any device,
@@ -31,8 +38,10 @@ class ShareActivity : Activity(), Lan.Events {
 
     private lateinit var meTv: TextView
     private lateinit var webTv: TextView
+    private lateinit var qrIv: ImageView
     private lateinit var sendTv: TextView
     private lateinit var peersBox: LinearLayout
+    private lateinit var historyBox: LinearLayout
     private lateinit var statusTv: TextView
     private var recvDialog: Pair<AlertDialog, (String, Int) -> Unit>? = null
     private var asking: AlertDialog? = null
@@ -116,9 +125,23 @@ class ShareActivity : Activity(), Lan.Events {
             orientation = LinearLayout.HORIZONTAL
             addView(button(t("Files", "ملفات"), false) { pick() }, lp(0, WRAP_CONTENT, 1f).margins(this@ShareActivity, r = 6))
             addView(button(t("Text", "نص"), false) {
-                ask(t("Message to send", "الرسالة")) { text = it; items = emptyList(); refreshSend() }
+                ask(t("Message to send", "الرسالة")) {
+                    text = it; items = emptyList()
+                    ShareService.inst?.server?.sharedClip = it
+                    refreshSend()
+                }
             }, lp(0, WRAP_CONTENT, 1f).margins(this@ShareActivity, r = 6))
-            addView(button(t("Clear", "مسح"), false) { items = emptyList(); text = null; refreshSend() }, lp(0, WRAP_CONTENT, 1f))
+            addView(button(t("Clipboard", "الحافظة"), false) {
+                val clip = getSystemService(ClipboardManager::class.java).primaryClip?.getItemAt(0)?.text?.toString()?.trim().orEmpty()
+                if (clip.isEmpty()) toast(t("Clipboard is empty", "الحافظة فارغة"))
+                else {
+                    text = clip; items = emptyList()
+                    ShareService.inst?.server?.sharedClip = clip
+                    refreshSend()
+                    toast(t("Clipboard ready to send ✓", "الحافظة جاهزة للإرسال ✓"))
+                }
+            }, lp(0, WRAP_CONTENT, 1f).margins(this@ShareActivity, r = 6))
+            addView(button(t("Clear", "مسح"), false) { items = emptyList(); text = null; refreshSend() }, lp(0, WRAP_CONTENT, 0.8f))
         })
         col.addView(send, lp().margins(this, b = 12))
 
@@ -136,12 +159,36 @@ class ShareActivity : Activity(), Lan.Events {
         // browser
         val web = cardBox()
         web.addView(label(t("Browser file manager (PC, TV, iPhone…)", "إدارة الملفات من المتصفح (كمبيوتر، تلفاز، آيفون…)"), 15f, C.GREEN, true))
+        qrIv = ImageView(this).apply {
+            setBackgroundColor(Color.WHITE)
+            setPadding(dp(8), dp(8), dp(8), dp(8))
+            gone(true)
+        }
         webTv = label("", 15f, C.TEXT).apply { setPadding(0, dp(6), 0, dp(4)); setTextIsSelectable(true) }
-        web.addView(webTv)
-        web.addView(label(t("Open the address on the same Wi-Fi and type the code: browse, view, download, upload, rename and delete — like PlainApp. The code changes every time Sahl Share starts.",
-            "افتح العنوان على نفس شبكة الواي فاي واكتب الرمز: تصفّح وعرض وتنزيل ورفع وإعادة تسمية وحذف — مثل PlainApp. يتغيّر الرمز في كل مرة يبدأ فيها سهل للمشاركة."), 13f, C.SUB))
+        web.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(webTv, lp(0, WRAP_CONTENT, 1f))
+            addView(qrIv, LinearLayout.LayoutParams(dp(140), dp(140)).margins(this@ShareActivity, l = 10, tp = 6, b = 4))
+        })
+        web.addView(label(t("Scan the QR code or open the address on the same Wi-Fi and type the code: browse, view, download, upload, rename and delete. The code changes every time Sahl Share starts.",
+            "امسح رمز QR أو افتح العنوان على نفس شبكة الواي فاي واكتب الرمز: تصفّح وعرض وتنزيل ورفع وإعادة تسمية وحذف. يتغيّر الرمز في كل مرة يبدأ فيها سهل للمشاركة."), 13f, C.SUB))
         web.addView(toggle(t("Let the browser see all my files (off = Received folder only)", "السماح للمتصفح برؤية كل ملفاتي (عند الإيقاف: مجلد المستلمة فقط)"), "webfull"))
         col.addView(web, lp().margins(this, b = 12))
+
+        // recent transfers
+        val histCard = cardBox()
+        histCard.addView(LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(label(t("Recent transfers", "التحويلات الأخيرة"), 15f, C.GREEN, true), lp(0, WRAP_CONTENT, 1f))
+            addView(TextView(this@ShareActivity).apply {
+                text = t("Clear", "مسح"); textSize = 13f; setTextColor(C.SUB); setPadding(dp(8), dp(4), dp(4), dp(4))
+                setOnClickListener { Lan.clearHistory(this@ShareActivity); drawHistory() }
+            })
+        })
+        historyBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setPadding(0, dp(6), 0, 0) }
+        histCard.addView(historyBox)
+        col.addView(histCard, lp().margins(this, b = 12))
+        drawHistory()
 
         col.addView(button(t("📂  Open received files", "📂  فتح الملفات المستلمة"), false) {
             startActivity(Intent(this, MainActivity::class.java).putExtra("path", Fs.received.apply { mkdirs() }.absolutePath).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
@@ -177,6 +224,46 @@ class ShareActivity : Activity(), Lan.Events {
                         else t("Visible on Wi-Fi · $ip", "ظاهر على الواي فاي · $ip")
         val code = ShareService.inst?.server?.code ?: "…"
         webTv.text = if (ip == "?") "—" else "http://$ip:${Lan.PORT}\n" + t("Code: ", "الرمز: ") + code
+        if (ip != "?" && code != "…") {
+            val url = "http://$ip:${Lan.PORT}/?c=$code"
+            qrIv.setImageBitmap(makeQr(url, dp(140)))
+            qrIv.gone(false)
+        } else {
+            qrIv.gone(true)
+        }
+    }
+
+    private fun makeQr(text: String, size: Int): Bitmap? = try {
+        val m = QRCodeWriter().encode(text, BarcodeFormat.QR_CODE, size, size)
+        val bmp = Bitmap.createBitmap(size, size, Bitmap.Config.RGB_565)
+        for (x in 0 until size) for (y in 0 until size) {
+            bmp.setPixel(x, y, if (m.get(x, y)) Color.BLACK else Color.WHITE)
+        }
+        bmp
+    } catch (_: Exception) { null }
+
+    private fun drawHistory() {
+        if (!::historyBox.isInitialized) return
+        historyBox.removeAllViews()
+        val list = Lan.history(this)
+        if (list.isEmpty()) {
+            historyBox.addView(label(t("No transfers yet.", "لا توجد تحويلات بعد."), 13f, C.SUB))
+            return
+        }
+        val df = DateFormat.getTimeInstance(DateFormat.SHORT)
+        for (h in list.take(8)) {
+            val arrow = if (h.dir == "out") "⬆" else "⬇"
+            val row = label("$arrow ${h.summary} · ${h.peer} · ${df.format(Date(h.at))}", 13f, C.TEXT).apply {
+                setPadding(0, dp(4), 0, dp(4))
+                setOnClickListener {
+                    if (h.path.isNotEmpty()) {
+                        val f = File(h.path)
+                        if (f.exists()) showInFolder(f)
+                    }
+                }
+            }
+            historyBox.addView(row)
+        }
     }
 
     private fun refreshSend() {
@@ -236,7 +323,12 @@ class ShareActivity : Activity(), Lan.Events {
         Thread {
             val result = if (msg != null) Lan.sendText(this, p, msg)
                 else Lan.send(this, p, its) { name, done, total -> set("$name · ${done.human()} / ${total.human()}", if (done == 0L) -1 else (done * 100 / total).toInt()) }
-            main.post { d.dismiss(); dialog().setMessage(result).setPositiveButton(t("OK", "موافق"), null).show() }
+            if (result.contains("✓")) {
+                val summary = if (msg != null) "💬 " + msg.take(60) else if (its.size == 1) its[0].name else t("${its.size} files", "${its.size} ملف")
+                val tot = if (msg != null) msg.length.toLong() else its.sumOf { it.size }
+                Lan.recordHistory(this, "out", p.alias, summary, tot)
+            }
+            main.post { d.dismiss(); drawHistory(); dialog().setMessage(result).setPositiveButton(t("OK", "موافق"), null).show() }
         }.start()
     }
 
@@ -282,13 +374,15 @@ class ShareActivity : Activity(), Lan.Events {
                 val f = lastFile
                 if (count == 1 && f != null && f.exists()) {
                     when {
-                        Zip.isZip(f) || ViewerActivity.kind(f) == null -> Fs.open(this, f)
+                        Zip.isArchive(f) -> startActivity(Intent(this, ArchiveActivity::class.java).putExtra("path", f.absolutePath))
+                        ViewerActivity.kind(f) == null -> Fs.open(this, f)
                         else -> startActivity(Intent(this, ViewerActivity::class.java).putExtra("path", f.absolutePath))
                     }
                 } else showInFolder(f)
             }
             .setNeutralButton(if (count == 1) t("Show in folder", "عرض في المجلد") else null) { _, _ -> showInFolder(lastFile) }
             .setNegativeButton(t("Close", "إغلاق"), null).show()
+        drawHistory()
     }
 
     private fun showInFolder(f: File?) {

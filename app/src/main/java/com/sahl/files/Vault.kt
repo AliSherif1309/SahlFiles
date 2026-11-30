@@ -37,7 +37,32 @@ object Vault {
     class Entry(val id: String, val name: String, val size: Long, val added: Long, val from: String)
 
     @Volatile var master: SecretKey? = null
+    @Volatile var backgroundedAt: Long = 0L
     val unlocked get() = master != null
+
+    fun autoLockMs(c: Context): Long = c.getSharedPreferences("vault_prefs", 0).getLong("auto_lock_ms", 0L)
+    fun setAutoLockMs(c: Context, ms: Long) { c.getSharedPreferences("vault_prefs", 0).edit().putLong("auto_lock_ms", ms).apply() }
+
+    fun wrongCount(c: Context): Int = c.getSharedPreferences("vault_prefs", 0).getInt("wrong_count", 0)
+    fun lockoutUntil(c: Context): Long = c.getSharedPreferences("vault_prefs", 0).getLong("lockout_until", 0L)
+
+    fun recordFailure(c: Context): Long {
+        val p = c.getSharedPreferences("vault_prefs", 0)
+        val count = p.getInt("wrong_count", 0) + 1
+        val cooldownMs = when {
+            count >= 10 -> 5 * 60_000L
+            count >= 8 -> 60_000L
+            count >= 5 -> 30_000L
+            else -> 0L
+        }
+        val until = if (cooldownMs > 0L) System.currentTimeMillis() + cooldownMs else 0L
+        p.edit().putInt("wrong_count", count).putLong("lockout_until", until).apply()
+        return until
+    }
+
+    fun resetFailures(c: Context) {
+        c.getSharedPreferences("vault_prefs", 0).edit().putInt("wrong_count", 0).putLong("lockout_until", 0L).apply()
+    }
 
     fun dir(c: Context) = File(c.filesDir, "vault").apply { mkdirs() }
     private fun pinFile(c: Context) = File(dir(c), "pin.key")
@@ -53,11 +78,14 @@ object Vault {
 
     // ---------------------------------------------------------------- small helpers
 
-    private fun seal(key: SecretKey, data: ByteArray, aad: ByteArray? = null): ByteArray {
+    private fun seal(key: SecretKey, data: ByteArray, aad: ByteArray? = null): ByteArray =
+        seal(key, data, 0, data.size, aad)
+
+    private fun seal(key: SecretKey, data: ByteArray, offset: Int, len: Int, aad: ByteArray? = null): ByteArray {
         val ci = Cipher.getInstance("AES/GCM/NoPadding")
         ci.init(Cipher.ENCRYPT_MODE, key)                // the provider picks a fresh random IV
         if (aad != null) ci.updateAAD(aad)
-        val ct = ci.doFinal(data)
+        val ct = ci.doFinal(data, offset, len)
         return ci.iv + ct
     }
 
@@ -165,17 +193,18 @@ object Vault {
             var done = 0L
             DataOutputStream(out.outputStream().buffered(256 * 1024)).use { o ->
                 input.use { inp ->
-                    val buf = ByteArray(CHUNK); var i = 0
-                    var n = readFully(inp, buf)
+                    var cur = ByteArray(CHUNK)
+                    var nxt = ByteArray(CHUNK)
+                    var i = 0
+                    var n = readFully(inp, cur)
                     while (true) {
-                        val next = if (n == CHUNK) ByteArray(CHUNK) else null
-                        val nextN = if (next != null) readFully(inp, next) else -1
-                        val last = next == null || nextN <= 0
-                        val blob = seal(m, buf.copyOf(maxOf(n, 0)), aad(id, i, last))
+                        val nextN = if (n == CHUNK) readFully(inp, nxt) else -1
+                        val last = nextN <= 0
+                        val blob = seal(m, cur, 0, maxOf(n, 0), aad(id, i, last))
                         o.writeInt(blob.size); o.write(blob)
                         done += maxOf(n, 0); tick(done); i++
                         if (last) break
-                        System.arraycopy(next!!, 0, buf, 0, nextN); n = nextN
+                        val tmp = cur; cur = nxt; nxt = tmp; n = nextN
                     }
                 }
             }
@@ -197,13 +226,16 @@ object Vault {
             DataInputStream(dataFile(c, e.id).inputStream().buffered(256 * 1024)).use { inp ->
                 out.use { o ->
                     var i = 0; var done = 0L; var sawLast = false
-                    while (!sawLast) {
-                        val b0 = inp.read(); if (b0 < 0) break
+                    var b0 = inp.read()
+                    while (b0 >= 0) {
                         val len = (b0 shl 24) or (inp.readUnsignedByte() shl 16) or (inp.readUnsignedByte() shl 8) or inp.readUnsignedByte()
                         val blob = ByteArray(len); inp.readFully(blob)
-                        val plain = try { open(m, blob, aad(e.id, i, false)) }
-                                    catch (_: Exception) { sawLast = true; open(m, blob, aad(e.id, i, true)) }
+                        val nextB0 = inp.read()
+                        val isLast = nextB0 < 0
+                        val plain = open(m, blob, aad(e.id, i, isLast))
                         o.write(plain); done += plain.size; tick(done); i++
+                        if (isLast) { sawLast = true; break }
+                        b0 = nextB0
                     }
                     if (!sawLast) throw IllegalStateException("truncated")
                 }
@@ -215,5 +247,72 @@ object Vault {
     fun remove(c: Context, e: Entry) {
         dataFile(c, e.id).delete()
         synchronized(this) { saveIndex(c, entries(c).filter { it.id != e.id }) }
+    }
+
+    /** Exports the encrypted vault (pin.key, index.enc, and *.bin) as a single zip archive. */
+    fun exportBackup(c: Context, out: OutputStream, tick: (String, Int) -> Unit): Boolean = try {
+        val d = dir(c)
+        val files = (d.listFiles() ?: emptyArray()).filter {
+            it.isFile && (it.name == "pin.key" || it.name == "index.enc" || it.name.endsWith(".bin"))
+        }
+        val buf = ByteArray(256 * 1024)
+        java.util.zip.ZipOutputStream(out.buffered(256 * 1024), Charsets.UTF_8).use { z ->
+            files.forEachIndexed { idx, f ->
+                tick(f.name, idx * 100 / files.size.coerceAtLeast(1))
+                z.putNextEntry(java.util.zip.ZipEntry(f.name).apply { time = f.lastModified() })
+                f.inputStream().use { inp ->
+                    while (true) {
+                        val n = inp.read(buf); if (n < 0) break
+                        z.write(buf, 0, n)
+                    }
+                }
+                z.closeEntry()
+            }
+        }
+        true
+    } catch (_: Exception) { false }
+
+    /** Restores an encrypted vault backup zip into [dir] and locks the vault. */
+    fun importBackup(c: Context, inp: InputStream, tick: (String, Int) -> Unit): Boolean {
+        val staging = File(c.cacheDir, "vault_restore_${System.currentTimeMillis()}").apply { mkdirs() }
+        return try {
+            val root = staging.canonicalPath + File.separator
+            val buf = ByteArray(256 * 1024)
+            var count = 0
+            java.util.zip.ZipInputStream(inp.buffered(256 * 1024), Charsets.UTF_8).use { z ->
+                while (true) {
+                    val e = z.nextEntry ?: break
+                    if (e.isDirectory) continue
+                    val clean = e.name.substringAfterLast('/').substringAfterLast('\\')
+                    if (clean != "pin.key" && clean != "index.enc" && !clean.endsWith(".bin")) continue
+                    val out = File(staging, clean)
+                    if (!out.canonicalPath.startsWith(root)) continue
+                    tick(clean, -1)
+                    out.outputStream().use { o ->
+                        while (true) {
+                            val n = z.read(buf); if (n < 0) break
+                            o.write(buf, 0, n)
+                        }
+                    }
+                    count++
+                }
+            }
+            if (!File(staging, "pin.key").exists() || !File(staging, "index.enc").exists() || count < 2) {
+                return false
+            }
+            lock(c)
+            val target = dir(c)
+            (target.listFiles() ?: emptyArray()).forEach { it.deleteRecursively() }
+            (staging.listFiles() ?: emptyArray()).forEach { f ->
+                val dst = File(target, f.name)
+                if (!f.renameTo(dst)) f.copyTo(dst, overwrite = true)
+            }
+            resetFailures(c)
+            true
+        } catch (_: Exception) {
+            false
+        } finally {
+            staging.deleteRecursively()
+        }
     }
 }
