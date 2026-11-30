@@ -4,11 +4,11 @@ plugins {
 }
 android {
     namespace = "com.sahl.files"
-    compileSdk = 34
+    compileSdk = 35
     defaultConfig {
         applicationId = "com.sahl.files"
         minSdk = 30            // Android 11+: all-files access, BiometricPrompt with PIN fallback
-        targetSdk = 34
+        targetSdk = 35
         // GitHub Actions run number becomes the version, so every release is newer
         val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
         versionCode = run
@@ -40,4 +40,9 @@ dependencies {
     implementation("androidx.swiperefreshlayout:swiperefreshlayout:1.1.0")   // pull to refresh
     implementation("dev.rikka.shizuku:api:13.1.5")        // Shizuku: clear app caches, reach Android/data (no root)
     implementation("dev.rikka.shizuku:provider:13.1.5")
+    implementation("net.lingala.zip4j:zip4j:2.11.5")
+    implementation("org.apache.commons:commons-compress:1.26.2")
+    implementation("org.tukaani:xz:1.9")
+    implementation("com.github.junrar:junrar:7.5.5")
+    implementation("com.google.zxing:core:3.5.3")
 }

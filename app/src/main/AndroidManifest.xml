@@ -61,6 +61,8 @@
         <activity android:name=".VaultActivity" android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout"
             android:excludeFromRecents="true" />
+        <activity android:name=".ArchiveActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout" />
 
         <activity android:name=".ShareActivity" android:exported="true"
             android:label="@string/share_label"
@@ -79,6 +81,8 @@
         </activity>
 
         <service android:name=".ShareService" android:exported="false"
+            android:foregroundServiceType="dataSync" />
+        <service android:name=".TransferService" android:exported="false"
             android:foregroundServiceType="dataSync" />
 
         <receiver android:name=".UpdateCheckReceiver" android:exported="false" />

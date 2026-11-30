@@ -39,17 +39,45 @@ class VaultActivity : Activity() {
         window.addFlags(WindowManager.LayoutParams.FLAG_SECURE)   // no screenshots, hidden in recent apps
         C.init(this)
         pendingAdd = intent.getStringArrayListExtra("add") ?: emptyList()
-        Vault.lock(this)
-        if (!Vault.isSetUp(this)) setupScreen() else lockedScreen()
+        val timeout = Vault.autoLockMs(this)
+        if (!Vault.unlocked || timeout == 0L || (Vault.backgroundedAt > 0L && System.currentTimeMillis() - Vault.backgroundedAt > timeout)) {
+            Vault.lock(this)
+        }
+        Vault.backgroundedAt = 0L
+        when {
+            !Vault.isSetUp(this) -> setupScreen()
+            Vault.unlocked -> opened()
+            else -> lockedScreen()
+        }
     }
 
     override fun onStop() {
         super.onStop()
-        // leaving the app locks the vault (but not while a picker / viewer we opened is in front)
-        if (!openingOther && !isChangingConfigurations) { Vault.master = null; finish() }
+        // leaving the app locks the vault immediately or after the configured timeout
+        if (!openingOther && !isChangingConfigurations) {
+            val timeout = Vault.autoLockMs(this)
+            if (timeout == 0L) {
+                Vault.lock(this)
+                finish()
+            } else {
+                Vault.backgroundedAt = System.currentTimeMillis()
+            }
+        }
     }
 
-    override fun onResume() { super.onResume(); openingOther = false }
+    override fun onResume() {
+        super.onResume()
+        val wasOther = openingOther
+        openingOther = false
+        if (!wasOther && Vault.unlocked && Vault.backgroundedAt > 0L) {
+            val timeout = Vault.autoLockMs(this)
+            if (timeout > 0L && System.currentTimeMillis() - Vault.backgroundedAt > timeout) {
+                Vault.lock(this)
+                lockedScreen()
+            }
+            Vault.backgroundedAt = 0L
+        }
+    }
 
     override fun onDestroy() { super.onDestroy(); if (!isChangingConfigurations && !openingOther) Vault.master = null }
 
@@ -88,7 +116,8 @@ class VaultActivity : Activity() {
                     }.start()
                 }
             }
-        })
+        },
+        button(t("Restore from backup", "استعادة من نسخة احتياطية"), primary = false) { pickRestoreBackup() })
 
     private fun canBio(): Boolean {
         val km = getSystemService(KeyguardManager::class.java)
@@ -139,21 +168,33 @@ class VaultActivity : Activity() {
         if (Vault.unlockBio(this)) opened() else toast(t("Fingerprint key changed — use the PIN", "تغيّر مفتاح البصمة — استخدم الرمز"))
     }
 
-    private var wrong = 0
-    private fun pinUnlock() = ask(t("Vault PIN", "رمز الخزنة"), password = true, numeric = true) { pin ->
-        val (d, _) = progress(t("Unlocking", "جارٍ الفتح"))
-        Thread {
-            val ok = Vault.unlockPin(this, pin)
-            main.post {
-                d.dismiss()
-                if (ok) { wrong = 0; opened() }
-                else {
-                    wrong++
-                    toast(t("Wrong PIN", "رمز خاطئ"))
-                    if (wrong >= 5) { toast(t("Too many tries — wait 30 seconds", "محاولات كثيرة — انتظر 30 ثانية")); finish() }
+    private fun pinUnlock() {
+        val until = Vault.lockoutUntil(this)
+        val now = System.currentTimeMillis()
+        if (until > now) {
+            val sec = ((until - now) / 1000L).coerceAtLeast(1L)
+            toast(t("Too many tries — wait ${sec}s", "محاولات كثيرة — انتظر $sec ثانية"))
+            return
+        }
+        ask(t("Vault PIN", "رمز الخزنة"), password = true, numeric = true) { pin ->
+            val (d, _) = progress(t("Unlocking", "جارٍ الفتح"))
+            Thread {
+                val ok = Vault.unlockPin(this, pin)
+                main.post {
+                    d.dismiss()
+                    if (ok) { Vault.resetFailures(this); opened() }
+                    else {
+                        val lockUntil = Vault.recordFailure(this)
+                        if (lockUntil > System.currentTimeMillis()) {
+                            val sec = ((lockUntil - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L)
+                            toast(t("Wrong PIN — locked for ${sec}s", "رمز خاطئ — مقفل لمدة $sec ثانية"))
+                        } else {
+                            toast(t("Wrong PIN", "رمز خاطئ"))
+                        }
+                    }
                 }
-            }
-        }.start()
+            }.start()
+        }
     }
 
     // ---------------------------------------------------------------- unlocked
@@ -212,11 +253,58 @@ class VaultActivity : Activity() {
             .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 7)
     }
 
+    private fun pickExportBackup() {
+        openingOther = true
+        val i = Intent(Intent.ACTION_CREATE_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE)
+            .setType("application/zip").putExtra(Intent.EXTRA_TITLE, "SahlVault_backup.sahlvault")
+        startActivityForResult(i, 8)
+    }
+
+    private fun pickRestoreBackup() {
+        openingOther = true
+        val i = Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        startActivityForResult(i, 9)
+    }
+
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
         openingOther = false
-        if (req != 7 || res != RESULT_OK || data == null || !Vault.unlocked) return
+        if (res != RESULT_OK || data == null) return
+        if (req == 8) {
+            val u = data.data ?: return
+            val (d, set) = progress(t("Exporting encrypted backup", "تصدير نسخة مشفّرة"))
+            Thread {
+                val ok = try {
+                    contentResolver.openOutputStream(u)?.use { out -> Vault.exportBackup(this, out) { name, pct -> set(name, pct) } } ?: false
+                } catch (_: Exception) { false }
+                main.post {
+                    d.dismiss()
+                    toast(if (ok) t("Backup exported ✓", "تم تصدير النسخة الاحتياطية ✓") else t("Export failed", "فشل التصدير"))
+                }
+            }.start()
+            return
+        }
+        if (req == 9) {
+            val u = data.data ?: return
+            val (d, set) = progress(t("Restoring backup", "استعادة النسخة الاحتياطية"))
+            Thread {
+                val ok = try {
+                    contentResolver.openInputStream(u)?.use { inp -> Vault.importBackup(this, inp) { name, pct -> set(name, pct) } } ?: false
+                } catch (_: Exception) { false }
+                main.post {
+                    d.dismiss()
+                    if (ok) {
+                        toast(t("Restored ✓ Unlock with the backup PIN", "تمت الاستعادة ✓ افتح برمز النسخة الاحتياطية"))
+                        lockedScreen()
+                    } else {
+                        toast(t("Invalid or damaged backup file", "ملف نسخة احتياطية غير صالح أو تالف"))
+                    }
+                }
+            }.start()
+            return
+        }
+        if (req != 7 || !Vault.unlocked) return
         val uris = ArrayList<Uri>()
         data.clipData?.let { c -> for (i in 0 until c.itemCount) uris.add(c.getItemAt(i).uri) } ?: data.data?.let { uris.add(it) }
         val (d, set) = progress(t("Encrypting", "جارٍ التشفير"))
@@ -279,9 +367,19 @@ class VaultActivity : Activity() {
 
     private fun settings() {
         val bioOn = Vault.bioEnabled(this)
+        val curTimeout = Vault.autoLockMs(this)
+        val timeoutLabel = when (curTimeout) {
+            60_000L -> t("1 min", "دقيقة واحدة")
+            300_000L -> t("5 min", "5 دقائق")
+            else -> t("Immediate", "فوري")
+        }
         val opts = arrayOf(
             t("Change PIN", "تغيير الرمز"),
-            if (bioOn) t("Turn off fingerprint unlock", "إيقاف الفتح بالبصمة") else t("Turn on fingerprint unlock", "تفعيل الفتح بالبصمة"))
+            if (bioOn) t("Turn off fingerprint unlock", "إيقاف الفتح بالبصمة") else t("Turn on fingerprint unlock", "تفعيل الفتح بالبصمة"),
+            t("Auto-lock: $timeoutLabel", "القفل التلقائي: $timeoutLabel"),
+            t("Export encrypted backup", "تصدير نسخة احتياطية مشفّرة"),
+            t("Restore from backup", "استعادة من نسخة احتياطية")
+        )
         dialog().setItems(opts) { _, w ->
             when (w) {
                 0 -> ask(t("New PIN", "الرمز الجديد"), password = true, numeric = true) { p1 ->
@@ -293,6 +391,21 @@ class VaultActivity : Activity() {
                 }
                 1 -> if (bioOn) { Vault.disableBio(this); toast(t("Fingerprint unlock is off", "تم إيقاف الفتح بالبصمة")) }
                      else if (canBio()) turnOnBio {} else toast(t("Set a screen lock and fingerprint first", "فعّل قفل الشاشة والبصمة أولًا"))
+                2 -> {
+                    val labels = arrayOf(t("Immediate on background", "فوري عند الخروج"), t("1 minute", "دقيقة واحدة"), t("5 minutes", "5 دقائق"))
+                    val values = longArrayOf(0L, 60_000L, 300_000L)
+                    val curIdx = values.indexOfFirst { it == curTimeout }.coerceAtLeast(0)
+                    dialog().setTitle(t("Auto-lock timeout", "مهلة القفل التلقائي"))
+                        .setSingleChoiceItems(labels, curIdx) { dd, which ->
+                            Vault.setAutoLockMs(this, values[which])
+                            dd.dismiss()
+                            toast(t("Updated ✓", "تم التحديث ✓"))
+                        }.show()
+                }
+                3 -> pickExportBackup()
+                4 -> confirm(t("Restore backup?", "استعادة نسخة احتياطية؟"),
+                    t("This replaces the current Vault contents with the backup.", "سيستبدل هذا محتويات الخزنة الحالية بالنسخة الاحتياطية."),
+                    t("Choose file", "اختيار ملف")) { pickRestoreBackup() }
             }
         }.show()
     }

@@ -1,8 +1,12 @@
 package com.sahl.files
 
 import android.app.Activity
+import android.content.BroadcastReceiver
+import android.content.Context
 import android.content.Intent
+import android.content.IntentFilter
 import android.graphics.Bitmap
+import android.graphics.Color
 import android.media.ThumbnailUtils
 import android.net.Uri
 import android.os.Bundle
@@ -12,6 +16,7 @@ import android.os.Looper
 import android.os.StatFs
 import android.os.storage.StorageManager
 import android.provider.Settings
+import android.text.InputType
 import android.text.TextUtils
 import android.util.LruCache
 import android.util.Size
@@ -21,11 +26,14 @@ import android.view.ViewGroup
 import android.view.ViewGroup.LayoutParams.MATCH_PARENT
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
 import android.widget.BaseAdapter
+import android.widget.CheckBox
+import android.widget.EditText
 import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ListView
+import android.widget.ProgressBar
 import android.widget.TextView
 import java.io.File
 import java.text.DateFormat
@@ -55,8 +63,21 @@ class MainActivity : Activity() {
     private lateinit var pasteBar: LinearLayout
     private lateinit var pasteTv: TextView
     private lateinit var places: LinearLayout
+    private lateinit var storageCards: LinearLayout
+    private lateinit var tabBar: LinearLayout
+    private lateinit var transferBanner: LinearLayout
+    private lateinit var transferTitle: TextView
+    private lateinit var transferSub: TextView
+    private lateinit var transferBar: ProgressBar
+    private lateinit var transferPauseBtn: TextView
+    private lateinit var copyTabAct: View
+    private lateinit var moveTabAct: View
     private lateinit var swipe: androidx.swiperefreshlayout.widget.SwipeRefreshLayout
     private val adapter = Adapter()
+
+    private class Tab(var dir: File, var title: String, var pos: Pair<Int, Int>? = null)
+    private val tabs = mutableListOf(Tab(Fs.root, ""))
+    private var activeTab = 0
 
     private var dir: File = Fs.root
     private var items: List<File> = emptyList()
@@ -66,6 +87,15 @@ class MainActivity : Activity() {
     private var clipMove = false
     private val positions = HashMap<String, Pair<Int, Int>>()   // folder -> (first row, its offset)
     private var pendingSelect: String? = null
+
+    private val mediaRx = object : BroadcastReceiver() {
+        override fun onReceive(context: Context?, intent: Intent?) {
+            if (built) {
+                buildPlaces()
+                buildStorageCards()
+            }
+        }
+    }
 
     private fun savePos() {
         if (!::list.isInitialized || searching != null) return
@@ -92,10 +122,25 @@ class MainActivity : Activity() {
         super.onCreate(b)
         C.init(this)
         intent.getStringExtra("path")?.let { dir = File(it) }
+        tabs[0].dir = dir
+        tabs[0].title = tabLabel(dir)
         pendingSelect = intent.getStringExtra("select")
+        val f = IntentFilter().apply {
+            addAction(Intent.ACTION_MEDIA_MOUNTED)
+            addAction(Intent.ACTION_MEDIA_UNMOUNTED)
+            addAction(Intent.ACTION_MEDIA_REMOVED)
+            addAction(Intent.ACTION_MEDIA_EJECT)
+            addDataScheme("file")
+        }
+        registerReceiver(mediaRx, f, Context.RECEIVER_EXPORTED)
     }
 
-    override fun onPause() { super.onPause(); savePos() }
+    override fun onPause() {
+        super.onPause()
+        savePos()
+        TransferService.listener = null
+        TransferService.onFinished = null
+    }
 
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i)
@@ -107,13 +152,25 @@ class MainActivity : Activity() {
         super.onResume()
         if (!Fs.hasAccess()) { built = false; showPermission(); return }
         if (!built) { build(); built = true; Thread { Trash.autoClean() }.start() }
+        TransferService.listener = { st -> renderTransferBanner(st) }
+        TransferService.onFinished = { _, dest, _, msg ->
+            toast(msg)
+            if (built && (dest.absolutePath == dir.absolutePath || dest.parentFile?.absolutePath == dir.absolutePath)) {
+                load(dir, keep = true)
+            }
+        }
+        renderTransferBanner(TransferService.currentStatus)
         val v = virtual; virtual = null
         if (v != null) showVirtual("📊 " + v.first, v.second)
         else if (searching == null) { val sel0 = pendingSelect; pendingSelect = null; load(dir, keep = true, select = sel0) }
         UpdatePrompt.checkOnStart(this)
     }
 
-    override fun onDestroy() { super.onDestroy(); thumbPool.shutdownNow() }
+    override fun onDestroy() {
+        try { unregisterReceiver(mediaRx) } catch (_: Exception) {}
+        super.onDestroy()
+        thumbPool.shutdownNow()
+    }
 
     // ------------------------------------------------------------------ permission
 
@@ -144,9 +201,43 @@ class MainActivity : Activity() {
             R.drawable.ic_sahl_search to { search() },
             R.drawable.ic_sahl_more to { menu() }))
 
+        tabBar = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(2), dp(12), dp(4)) }
+        rootView.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(tabBar) })
+        refreshTabs()
+
         places = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), 0, dp(12), 0) }
         rootView.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(places) })
         buildPlaces()
+
+        storageCards = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL; setPadding(dp(12), dp(6), dp(12), dp(2)) }
+        rootView.addView(HorizontalScrollView(this).apply { isHorizontalScrollBarEnabled = false; addView(storageCards) })
+        buildStorageCards()
+
+        transferTitle = label("", 13f, C.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        transferSub = label("", 11f, C.SUB).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
+        transferBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
+        transferPauseBtn = TextView(this).apply {
+            text = "⏸"; textSize = 15f; setTextColor(C.TEXT); setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = ripple(null); setOnClickListener { TransferService.togglePause(this@MainActivity) }
+        }
+        val transferCancelBtn = TextView(this).apply {
+            text = "✕"; textSize = 15f; setTextColor(C.RED); setPadding(dp(8), dp(4), dp(8), dp(4))
+            background = ripple(null); setOnClickListener { TransferService.cancelCurrent(this@MainActivity) }
+        }
+        transferBanner = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; background = round(C.CARD, 14); setPadding(dp(12), dp(8), dp(12), dp(8))
+            addView(LinearLayout(this@MainActivity).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.VERTICAL; addView(transferTitle); addView(transferSub)
+                }, lp(0, WRAP_CONTENT, 1f))
+                addView(transferPauseBtn)
+                addView(transferCancelBtn)
+            })
+            addView(transferBar, lp(MATCH_PARENT, dp(6)).margins(this@MainActivity, tp = 4))
+            gone(true)
+        }
+        rootView.addView(transferBanner, lp().margins(this, 12, 4, 12, 2))
 
         storageTv = label("", 12f, C.SUB).apply {
             setPadding(dp(18), dp(6), dp(18), 0)
@@ -190,7 +281,7 @@ class MainActivity : Activity() {
         // selection actions
         selCount = label("", 14f, C.TEXT, true).apply { setPadding(dp(14), 0, dp(10), 0) }
         val acts = LinearLayout(this).apply { orientation = LinearLayout.HORIZONTAL }
-        fun act(iconRes: Int, name: String, tint: Int = C.TEXT, run: () -> Unit) = acts.addView(LinearLayout(this).apply {
+        fun act(iconRes: Int, name: String, tint: Int = C.TEXT, run: () -> Unit): View = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setPadding(dp(10), dp(6), dp(10), dp(6)); background = ripple(null)
             addView(ImageView(this@MainActivity).apply {
@@ -199,11 +290,13 @@ class MainActivity : Activity() {
             }, LinearLayout.LayoutParams(dp(20), dp(20)))
             addView(label(name, 11f, C.SUB).apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
             setOnClickListener { run() }
-        })
+        }.also { acts.addView(it) }
         val goldSel = 0xFFF5C84C.toInt()
         act(R.drawable.ic_sahl_check_all, t("All", "الكل"), C.GREEN) { sel.addAll(items); refreshBars(); adapter.notifyDataSetChanged() }
         act(R.drawable.ic_sahl_copy, t("Copy", "نسخ")) { setClip(false) }
         act(R.drawable.ic_sahl_move, t("Move", "نقل")) { setClip(true) }
+        copyTabAct = act(R.drawable.ic_sahl_copy, t("Copy→Tab", "نسخ←تبويب"), C.GREEN) { transferToOtherTab(false) }
+        moveTabAct = act(R.drawable.ic_sahl_move, t("Move→Tab", "نقل←تبويب"), C.GREEN) { transferToOtherTab(true) }
         act(R.drawable.ic_sahl_edit, t("Rename", "تسمية")) { rename() }
         act(R.drawable.ic_sahl_bin, t("Delete", "حذف")) { delete() }
         act(R.drawable.ic_sahl_share, t("Share", "مشاركة")) { Fs.share(this, sel.toList()) }
@@ -299,6 +392,144 @@ class MainActivity : Activity() {
         } catch (_: Exception) {}
     }
 
+    // ------------------------------------------------------------------ tabs, removable storage, transfer banner
+
+    private fun tabLabel(d: File): String =
+        if (d.absolutePath == Fs.root.absolutePath) t("Phone", "الهاتف") else d.name.ifEmpty { d.absolutePath }
+
+    private fun refreshTabs() {
+        if (!::tabBar.isInitialized) return
+        tabBar.removeAllViews()
+        tabs.forEachIndexed { idx, tab ->
+            val on = idx == activeTab
+            val pill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                background = ripple(round(if (on) C.GREEN else C.CARD, 16))
+                setPadding(dp(12), dp(5), dp(if (tabs.size > 1) 6 else 12), dp(5))
+                addView(label(tab.title, 12f, if (on) Color.WHITE else C.TEXT, on).apply {
+                    maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                })
+                if (tabs.size > 1) {
+                    addView(TextView(this@MainActivity).apply {
+                        text = "✕"; textSize = 11f; setTextColor(if (on) Color.WHITE else C.SUB)
+                        setPadding(dp(8), dp(2), dp(4), dp(2))
+                        setOnClickListener { closeTab(idx) }
+                    })
+                }
+                setOnClickListener { if (!on) switchTab(idx) }
+            }
+            tabBar.addView(pill, lp(WRAP_CONTENT).margins(this, r = 6))
+        }
+        if (tabs.size < 4) {
+            tabBar.addView(TextView(this).apply {
+                text = "＋"; textSize = 14f; setTextColor(C.GREEN); gravity = Gravity.CENTER
+                background = ripple(round(C.CARD, 16))
+                setPadding(dp(12), dp(4), dp(12), dp(4))
+                setOnClickListener { openInNewTab(Fs.root) }
+            })
+        }
+    }
+
+    private fun switchTab(idx: Int) {
+        if (idx !in tabs.indices) return
+        savePos()
+        tabs[activeTab].dir = dir
+        tabs[activeTab].title = tabLabel(dir)
+        tabs[activeTab].pos = positions[dir.absolutePath]
+        activeTab = idx
+        val target = tabs[idx]
+        target.pos?.let { positions[target.dir.absolutePath] = it }
+        refreshTabs()
+        load(target.dir, keep = true)
+    }
+
+    private fun openInNewTab(d: File) {
+        if (tabs.size >= 4) { toast(t("Max 4 tabs", "الحد الأقصى 4 تبويبات")); return }
+        savePos()
+        tabs[activeTab].dir = dir
+        tabs[activeTab].title = tabLabel(dir)
+        tabs.add(Tab(d, tabLabel(d)))
+        activeTab = tabs.size - 1
+        refreshTabs()
+        load(d, keep = true)
+    }
+
+    private fun closeTab(idx: Int) {
+        if (tabs.size <= 1 || idx !in tabs.indices) return
+        tabs.removeAt(idx)
+        if (activeTab >= tabs.size) activeTab = tabs.size - 1
+        else if (activeTab > idx) activeTab--
+        refreshTabs()
+        load(tabs[activeTab].dir, keep = true)
+    }
+
+    private fun buildStorageCards() {
+        if (!::storageCards.isInitialized) return
+        storageCards.removeAllViews()
+        val vols = try {
+            val sm = getSystemService(StorageManager::class.java)
+            sm.storageVolumes.filter { it.isRemovable && it.directory != null && it.directory!!.exists() && it.directory!!.canRead() }
+        } catch (_: Exception) { emptyList() }
+        storageCards.gone(vols.isEmpty())
+        for (v in vols) {
+            val d = v.directory ?: continue
+            val st = try { StatFs(d.absolutePath) } catch (_: Exception) { null }
+            val total = st?.totalBytes?.coerceAtLeast(1L) ?: 1L
+            val free = st?.availableBytes ?: 0L
+            val usedPct = ((total - free) * 100 / total).toInt().coerceIn(0, 100)
+            val card = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                background = ripple(round(C.CARD, 14))
+                setPadding(dp(12), dp(8), dp(12), dp(8))
+                addView(LinearLayout(this@MainActivity).apply {
+                    orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(R.drawable.ic_sahl_sd); setColorFilter(C.GOLD)
+                    }, LinearLayout.LayoutParams(dp(18), dp(18)).margins(this@MainActivity, r = 6))
+                    addView(label(v.getDescription(this@MainActivity), 13f, C.TEXT, true).apply {
+                        maxLines = 1; ellipsize = TextUtils.TruncateAt.END
+                    }, lp(0, WRAP_CONTENT, 1f))
+                    addView(TextView(this@MainActivity).apply {
+                        text = "⏏"; textSize = 15f; setTextColor(C.SUB); setPadding(dp(8), 0, 0, 0)
+                        setOnClickListener {
+                            try { startActivity(Intent(Settings.ACTION_MEMORY_CARD_SETTINGS)) }
+                            catch (_: Exception) {
+                                try { startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) } catch (_: Exception) {}
+                            }
+                        }
+                    })
+                })
+                if (st != null) {
+                    addView(label(t("${free.human()} free of ${total.human()}", "متاح ${free.human()} من ${total.human()}"), 11f, C.SUB)
+                        .apply { setPadding(0, dp(2), 0, dp(4)) })
+                    addView(ProgressBar(this@MainActivity, null, android.R.attr.progressBarStyleHorizontal).apply {
+                        max = 100; progress = usedPct
+                    }, lp(dp(170), dp(4)))
+                }
+                setOnClickListener { load(d) }
+                setOnLongClickListener { openInNewTab(d); true }
+            }
+            storageCards.addView(card, lp(WRAP_CONTENT).margins(this, r = 8))
+        }
+    }
+
+    private fun renderTransferBanner(st: TransferService.Status?) {
+        if (!::transferBanner.isInitialized) return
+        if (st == null || !st.active) {
+            transferBanner.gone(true)
+            return
+        }
+        transferBanner.gone(false)
+        transferTitle.text = st.title + (if (st.queueSize > 1) " (+${st.queueSize - 1})" else "")
+        val pct = if (st.total > 0) (st.done * 100 / st.total).toInt().coerceIn(0, 100) else 0
+        transferBar.progress = pct
+        val speedStr = if (st.paused) t("Paused", "متوقف مؤقتًا")
+                       else if (st.speedBps > 0) "${st.speedBps.human()}/s · ETA ${TransferService.formatEta(st.etaSec)}"
+                       else "${st.done.human()} / ${st.total.human()}"
+        transferSub.text = (if (st.fileName.isNotEmpty()) "${st.fileName} · " else "") + "$pct% · $speedStr"
+        transferPauseBtn.text = if (st.paused) "▶" else "⏸"
+    }
+
     // ------------------------------------------------------------------ listing
 
     private fun sorted(fs: List<File>): List<File> {
@@ -335,6 +566,11 @@ class MainActivity : Activity() {
             val s = sorted(all)
             main.post {
                 dir = target; items = s
+                if (activeTab in tabs.indices) {
+                    tabs[activeTab].dir = target
+                    tabs[activeTab].title = tabLabel(target)
+                    refreshTabs()
+                }
                 if (!keep) sel.clear()
                 adapter.notifyDataSetChanged()
                 val rel = target.absolutePath.removePrefix(Fs.root.absolutePath).trim('/')
@@ -360,7 +596,7 @@ class MainActivity : Activity() {
     private fun refresh() {
         val s = searching
         when {
-            s == null -> { dirSizes.keys.removeAll { it.startsWith(dir.absolutePath) }; buildPlaces(); load(dir, keep = true) }
+            s == null -> { dirSizes.keys.removeAll { it.startsWith(dir.absolutePath) }; buildPlaces(); buildStorageCards(); load(dir, keep = true) }
             s.startsWith("🕘") -> { showRecent(); swipe.isRefreshing = false }
             else -> { items = items.filter { it.exists() }; adapter.notifyDataSetChanged(); swipe.isRefreshing = false }
         }
@@ -454,7 +690,7 @@ class MainActivity : Activity() {
         val old = (prefs.getString("recent", "") ?: "").split('\n').filter { it.isNotEmpty() && it != f.absolutePath }
         prefs.edit().putString("recent", (listOf(f.absolutePath) + old).take(40).joinToString("\n")).apply()
         when {
-            Zip.isZip(f) -> zipMenu(f)
+            Zip.isArchive(f) -> startActivity(Intent(this, ArchiveActivity::class.java).putExtra("path", f.absolutePath))
             ViewerActivity.kind(f) != null -> startActivity(Intent(this, ViewerActivity::class.java).putExtra("path", f.absolutePath))
             else -> Fs.open(this, f)
         }
@@ -473,20 +709,26 @@ class MainActivity : Activity() {
     private fun zipSelected() {
         val src = sel.toList()
         val base = if (src.size == 1) src[0].nameWithoutExtension.ifEmpty { src[0].name } else t("Archive", "ملفات")
-        ask(t("Zip file name", "اسم الملف المضغوط"), base) { n ->
-            val target = Fs.freeName(dir, Fs.cleanName(n).removeSuffix(".zip") + ".zip")
-            val total = src.sumOf { Fs.sizeOf(it) }.coerceAtLeast(1)
-            val (d, set) = progress(t("Compressing", "جارٍ الضغط"))
-            Thread {
-                val ok = try { Zip.create(src, target) { name, done -> set("$name · ${done.human()} / ${total.human()}", (done * 100 / total).toInt()) }; true }
-                         catch (e: Exception) { target.delete(); false }
-                main.post {
-                    d.dismiss()
-                    toast(if (ok) t("Created ${target.name} · ${target.length().human()}", "تم إنشاء ${target.name} · ${target.length().human()}") else t("Could not create the zip", "تعذّر إنشاء الملف المضغوط"))
-                    load(dir, select = target.absolutePath)
-                }
-            }.start()
+        val nameEt = EditText(this).apply { setText(base); setSelection(base.length); hint = t("Archive name", "اسم الأرشيف") }
+        val passEt = EditText(this).apply {
+            hint = t("Password (optional, AES-256)", "كلمة مرور (اختياري، AES-256)")
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
         }
+        val box = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
+            addView(nameEt, lp())
+            addView(passEt, lp().margins(this@MainActivity, tp = 8))
+        }
+        dialog().setTitle(t("Create ZIP", "إنشاء ملف مضغوط")).setView(box)
+            .setPositiveButton(t("Create", "إنشاء")) { _, _ ->
+                val n = nameEt.text.toString().trim().ifEmpty { base }
+                val pwd = passEt.text.toString().ifEmpty { null }
+                val target = Fs.freeName(dir, Fs.cleanName(n).removeSuffix(".zip") + ".zip")
+                sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
+                TransferService.enqueueCompress(this, src, target, pwd)
+                toast(t("Compressing in background…", "جارٍ الضغط في الخلفية…"))
+            }
+            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
     }
 
     private fun zipMenu(f: File) {
@@ -560,6 +802,10 @@ class MainActivity : Activity() {
     private fun refreshBars() {
         selBar.gone(sel.isEmpty())
         selCount.text = t("${sel.size} selected", "تم تحديد ${sel.size}")
+        if (::copyTabAct.isInitialized) {
+            copyTabAct.gone(tabs.size < 2)
+            moveTabAct.gone(tabs.size < 2)
+        }
         pasteBar.gone(clip.isEmpty())
         pasteTv.text = if (clipMove) t("Move ${clip.size} items", "نقل ${clip.size} عنصر") else t("Copy ${clip.size} items", "نسخ ${clip.size} عنصر")
     }
@@ -590,20 +836,80 @@ class MainActivity : Activity() {
 
     private fun paste() {
         val src = clip; val move = clipMove; val to = dir
-        val total = src.sumOf { Fs.sizeOf(it) }.coerceAtLeast(1)
-        val (d, set) = progress(if (move) t("Moving", "جارٍ النقل") else t("Copying", "جارٍ النسخ"))
-        Thread {
-            val ok = Fs.transfer(src, to, move) { name, done -> set("$name · ${done.human()} / ${total.human()}", (done * 100 / total).toInt()) }
-            main.post {
-                d.dismiss(); clip = emptyList()
-                toast(if (!ok) t("Some items could not be copied", "تعذّر نسخ بعض العناصر") else if (move) t("Moved ✓", "تم النقل ✓") else t("Copied ✓", "تم النسخ ✓"))
-                load(to, keep = true)
+        clip = emptyList(); refreshBars()
+        startTransferWithConflicts(src, to, move)
+    }
+
+    private fun transferToOtherTab(move: Boolean) {
+        if (tabs.size < 2 || sel.isEmpty()) return
+        val src = sel.toList()
+        val others = tabs.indices.filter { it != activeTab }
+        if (others.size == 1) {
+            val dst = tabs[others[0]].dir
+            sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
+            startTransferWithConflicts(src, dst, move)
+        } else {
+            val labels = others.map { tabs[it].title }.toTypedArray()
+            dialog().setTitle(if (move) t("Move to tab", "نقل إلى تبويب") else t("Copy to tab", "نسخ إلى تبويب"))
+                .setItems(labels) { _, w ->
+                    val dst = tabs[others[w]].dir
+                    sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
+                    startTransferWithConflicts(src, dst, move)
+                }.setNegativeButton(t("Cancel", "إلغاء"), null).show()
+        }
+    }
+
+    private fun startTransferWithConflicts(src: List<File>, dstDir: File, move: Boolean) {
+        val conflicts = src.filter { File(dstDir, it.name).exists() }
+        if (conflicts.isEmpty()) {
+            TransferService.enqueueCopyMove(this, src, dstDir, move)
+            return
+        }
+        val map = HashMap<String, ConflictAction>()
+        fun askAt(idx: Int) {
+            if (idx >= conflicts.size) {
+                TransferService.enqueueCopyMove(this, src, dstDir, move, map, ConflictAction.KEEP_BOTH)
+                return
             }
-        }.start()
+            val item = conflicts[idx]
+            val applyAll = CheckBox(this).apply {
+                text = t("Apply to all (${conflicts.size - idx} remaining)", "تطبيق على الكل (${conflicts.size - idx} متبقٍ)")
+                setTextColor(C.TEXT)
+            }
+            val msgTv = label(
+                t("“${item.name}” already exists in ${dstDir.name}.", "«${item.name}» موجود بالفعل في ${dstDir.name}."),
+                14f, C.TEXT
+            ).apply { setPadding(0, 0, 0, dp(8)) }
+            val box = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+                addView(msgTv)
+                if (conflicts.size - idx > 1) addView(applyAll)
+            }
+            fun choose(action: ConflictAction) {
+                if (applyAll.isChecked) {
+                    TransferService.enqueueCopyMove(this, src, dstDir, move, map, action)
+                } else {
+                    map[item.name] = action
+                    askAt(idx + 1)
+                }
+            }
+            dialog().setTitle(t("File conflict", "تعارض ملفات")).setView(box).setCancelable(false)
+                .setPositiveButton(t("Overwrite", "استبدال")) { _, _ -> choose(ConflictAction.OVERWRITE) }
+                .setNeutralButton(t("Keep both", "الاحتفاظ بالاثنين")) { _, _ -> choose(ConflictAction.KEEP_BOTH) }
+                .setNegativeButton(t("Skip", "تخطي")) { _, _ -> choose(ConflictAction.SKIP) }
+                .show()
+        }
+        askAt(0)
     }
 
     private fun rename() {
-        val f = sel.singleOrNull() ?: run { toast(t("Select one item to rename", "حدّد عنصرًا واحدًا لإعادة التسمية")); return }
+        if (sel.size > 1) {
+            BatchRename.show(this, sel.toList()) {
+                sel.clear(); refreshBars(); load(dir, keep = true)
+            }
+            return
+        }
+        val f = sel.singleOrNull() ?: run { toast(t("Select items to rename", "حدّد عناصر لإعادة التسمية")); return }
         ask(t("New name", "الاسم الجديد"), f.name) { n ->
             val to = File(f.parentFile, Fs.cleanName(n))
             if (to.exists()) toast(t("That name is taken", "الاسم مستخدم"))
@@ -654,6 +960,10 @@ class MainActivity : Activity() {
 
     private fun details() {
         val fs = sel.toList()
+        if (fs.size == 1 && fs[0].isFile) {
+            Inspector.show(this, fs[0])
+            return
+        }
         val (d, set) = progress(t("Details", "التفاصيل"))
         Thread {
             val size = fs.sumOf { Fs.sizeOf(it) }; val count = fs.sumOf { Fs.countIn(it) }
@@ -723,7 +1033,15 @@ class MainActivity : Activity() {
                         val it = its[i]
                         dialog().setTitle(it.file.name.substringAfter('_'))
                             .setPositiveButton(t("Restore", "استعادة")) { _, _ ->
-                                toast(if (Trash.restore(it)) t("Restored ✓", "تمت الاستعادة ✓") else t("Could not restore", "تعذّرت الاستعادة")); load(dir, keep = true)
+                                val (rd, _) = progress(t("Restoring", "جارٍ الاستعادة"))
+                                Thread {
+                                    val ok = Trash.restore(it)
+                                    main.post {
+                                        rd.dismiss()
+                                        toast(if (ok) t("Restored ✓", "تمت الاستعادة ✓") else t("Could not restore", "تعذّرت الاستعادة"))
+                                        load(dir, keep = true)
+                                    }
+                                }.start()
                             }
                             .setNeutralButton(t("Delete forever", "حذف نهائي")) { _, _ -> Thread { Trash.purge(it) }.start() }
                             .setNegativeButton(t("Cancel", "إلغاء"), null).show()

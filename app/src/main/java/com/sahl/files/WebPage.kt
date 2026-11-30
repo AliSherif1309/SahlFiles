@@ -104,6 +104,15 @@ tr.on{background:var(--sel)}
 
  <div id="p2" class="hide">
   <div class="card">
+   <b>📋 Clipboard & Text · الحافظة والنصوص</b>
+   <div class="bar-ctl">
+    <input type="text" id="clipin" class="ctl" placeholder="Send text or link to phone · إرسال نص أو رابط للهاتف">
+    <button onclick="sendClip()">Send · إرسال</button>
+    <button class="btn o" onclick="getClip()">↻ Get from phone · جلب</button>
+   </div>
+   <div id="clipout" class="s" style="margin-top:6px;word-break:break-all"></div>
+  </div>
+  <div class="card">
    <b>Files the phone is sharing · ملفات يشاركها الهاتف</b>
    <div class="bar-ctl">
     <button class="btn o" onclick="shared()" title="Refresh">↻ Refresh · تحديث</button>
@@ -260,8 +269,12 @@ function renderShared(){const f=${'$'}('files');
   const dl=document.createElement('a');dl.textContent='⬇';dl.title='Download';dl.href='/web/dl?c='+C+'&i='+x.i;act.append(dl);
   tr.append(act);tbl.append(tr)}
  f.append(tbl)}
+async function getClip(){const r=await api('/web/clip?c='+C);if(r.status!=200)return;const j=await r.json();${'$'}('clipout').textContent=j.text||'—'}
+async function sendClip(){const v=(${'$'}('clipin').value||'').trim();if(!v)return;const r=await api('/web/clip?c='+C,{method:'POST',body:v});if(r.status==200){${'$'}('clipin').value='';${'$'}('clipout').textContent='Sent ✓ · تم الإرسال ✓'}}
 document.addEventListener('keydown',e=>{if(e.key=='Escape')closeV()});
 ${'$'}('code').onkeyup=e=>{if(e.key=='Enter')go()};
+const urlCode=new URLSearchParams(location.search).get('c');
+if(urlCode){C=urlCode.trim()}
 if(C){${'$'}('code').value=C;go()}
 </script></body></html>"""
 }
