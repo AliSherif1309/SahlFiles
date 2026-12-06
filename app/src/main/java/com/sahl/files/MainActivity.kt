@@ -1049,6 +1049,9 @@ class MainActivity : Activity() {
                     if (showSizes) t("Hide folder sizes", "إخفاء أحجام المجلدات") else t("Show folder sizes", "إظهار أحجام المجلدات"),
                     R.drawable.ic_sahl_info
                 ) { showSizes = !showSizes; if (!showSizes) dirSizes.clear(); load(dir, keep = true) },
+                SahlUi.SheetAction(t("Settings", "الإعدادات"), R.drawable.ic_sahl_settings, tint = C.GREEN) {
+                    startActivity(Intent(this, SettingsActivity::class.java))
+                },
                 SahlUi.SheetAction(t("Check for updates", "البحث عن تحديث"), R.drawable.ic_sahl_refresh) {
                     UpdatePrompt.checkNow(this)
                 },

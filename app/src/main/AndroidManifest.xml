@@ -65,6 +65,8 @@
             android:excludeFromRecents="true" />
         <activity android:name=".ArchiveActivity" android:exported="false"
             android:configChanges="orientation|screenSize|screenLayout" />
+        <activity android:name=".SettingsActivity" android:exported="false"
+            android:configChanges="orientation|screenSize|screenLayout" />
 
         <activity android:name=".ShareActivity" android:exported="true"
             android:label="@string/share_label"
