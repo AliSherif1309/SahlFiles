@@ -219,29 +219,40 @@ object Vault {
         return off
     }
 
+    const val MAX_CHUNK_BLOB_BYTES = 4 * 1024 * 1024
+    const val MIN_CHUNK_BLOB_BYTES = 12 + 16 // 12-byte GCM IV + 16-byte GCM tag
+
+    fun isValidChunkLength(len: Int): Boolean = len in MIN_CHUNK_BLOB_BYTES..MAX_CHUNK_BLOB_BYTES
+
+    /** Decrypts a chunked vault stream into [out]. Fails if chunk headers are invalid or data is tampered/truncated. */
+    fun decryptStream(m: SecretKey, id: String, rawIn: InputStream, out: OutputStream, tick: (Long) -> Unit = {}): Boolean = try {
+        DataInputStream(rawIn.buffered(256 * 1024)).use { inp ->
+            out.use { o ->
+                var i = 0; var done = 0L; var sawLast = false
+                var b0 = inp.read()
+                while (b0 >= 0) {
+                    val len = (b0 shl 24) or (inp.readUnsignedByte() shl 16) or (inp.readUnsignedByte() shl 8) or inp.readUnsignedByte()
+                    if (!isValidChunkLength(len)) throw IllegalStateException("invalid chunk length: $len")
+                    val blob = ByteArray(len); inp.readFully(blob)
+                    val nextB0 = inp.read()
+                    val isLast = nextB0 < 0
+                    val plain = open(m, blob, aad(id, i, isLast))
+                    o.write(plain); done += plain.size; tick(done); i++
+                    if (isLast) { sawLast = true; break }
+                    b0 = nextB0
+                }
+                if (!sawLast) throw IllegalStateException("truncated")
+            }
+        }
+        true
+    } catch (_: Exception) { false }
+
     /** Decrypts an entry into [out]. Fails if anything was changed or cut. */
     fun export(c: Context, e: Entry, out: OutputStream, tick: (Long) -> Unit): Boolean {
         val m = master ?: return false
         return try {
-            DataInputStream(dataFile(c, e.id).inputStream().buffered(256 * 1024)).use { inp ->
-                out.use { o ->
-                    var i = 0; var done = 0L; var sawLast = false
-                    var b0 = inp.read()
-                    while (b0 >= 0) {
-                        val len = (b0 shl 24) or (inp.readUnsignedByte() shl 16) or (inp.readUnsignedByte() shl 8) or inp.readUnsignedByte()
-                        val blob = ByteArray(len); inp.readFully(blob)
-                        val nextB0 = inp.read()
-                        val isLast = nextB0 < 0
-                        val plain = open(m, blob, aad(e.id, i, isLast))
-                        o.write(plain); done += plain.size; tick(done); i++
-                        if (isLast) { sawLast = true; break }
-                        b0 = nextB0
-                    }
-                    if (!sawLast) throw IllegalStateException("truncated")
-                }
-            }
-            true
-        } catch (ex: Exception) { false }
+            decryptStream(m, e.id, dataFile(c, e.id).inputStream(), out, tick)
+        } catch (_: Exception) { false }
     }
 
     fun remove(c: Context, e: Entry) {
@@ -272,18 +283,30 @@ object Vault {
         true
     } catch (_: Exception) { false }
 
-    /** Restores an encrypted vault backup zip into [dir] and locks the vault. */
+    /** Restores an encrypted vault backup zip into [dir] safely (staging + atomic swap with rollback) and locks the vault. */
     fun importBackup(c: Context, inp: InputStream, tick: (String, Int) -> Unit): Boolean {
-        val staging = File(c.cacheDir, "vault_restore_${System.currentTimeMillis()}").apply { mkdirs() }
+        val ts = System.currentTimeMillis()
+        val staging = File(c.filesDir, "vault_restore_$ts").apply { mkdirs() }
+        val target = File(c.filesDir, "vault")
+        val oldBackup = File(c.filesDir, "vault_old_$ts")
+        var movedOldAside = false
         return try {
             val root = staging.canonicalPath + File.separator
+            val usable = staging.usableSpace
+            val maxBytes = if (usable > 0L) minOf(Zip.MAX_UNCOMPRESSED_BYTES, usable) else Zip.MAX_UNCOMPRESSED_BYTES
             val buf = ByteArray(256 * 1024)
             var count = 0
+            var totalEntries = 0
+            var totalBytes = 0L
             java.util.zip.ZipInputStream(inp.buffered(256 * 1024), Charsets.UTF_8).use { z ->
                 while (true) {
                     val e = z.nextEntry ?: break
+                    if (++totalEntries > Zip.MAX_ENTRIES) return false
                     if (e.isDirectory) continue
-                    val clean = e.name.substringAfterLast('/').substringAfterLast('\\')
+                    val rawName = e.name
+                    if (rawName.startsWith("/") || rawName.startsWith("\\") ||
+                        rawName.replace('\\', '/').split('/').any { it == ".." }) continue
+                    val clean = rawName.substringAfterLast('/').substringAfterLast('\\')
                     if (clean != "pin.key" && clean != "index.enc" && !clean.endsWith(".bin")) continue
                     val out = File(staging, clean)
                     if (!out.canonicalPath.startsWith(root)) continue
@@ -291,6 +314,8 @@ object Vault {
                     out.outputStream().use { o ->
                         while (true) {
                             val n = z.read(buf); if (n < 0) break
+                            totalBytes += n
+                            if (totalBytes > maxBytes) return false
                             o.write(buf, 0, n)
                         }
                     }
@@ -301,18 +326,24 @@ object Vault {
                 return false
             }
             lock(c)
-            val target = dir(c)
-            (target.listFiles() ?: emptyArray()).forEach { it.deleteRecursively() }
-            (staging.listFiles() ?: emptyArray()).forEach { f ->
-                val dst = File(target, f.name)
-                if (!f.renameTo(dst)) f.copyTo(dst, overwrite = true)
+            if (target.exists()) {
+                if (!target.renameTo(oldBackup)) return false
+                movedOldAside = true
             }
+            if (!staging.renameTo(target)) {
+                if (movedOldAside) oldBackup.renameTo(target)
+                return false
+            }
+            if (movedOldAside) oldBackup.deleteRecursively()
             resetFailures(c)
             true
         } catch (_: Exception) {
+            if (movedOldAside && !target.exists() && oldBackup.exists()) {
+                oldBackup.renameTo(target)
+            }
             false
         } finally {
-            staging.deleteRecursively()
+            if (staging.exists()) staging.deleteRecursively()
         }
     }
 }

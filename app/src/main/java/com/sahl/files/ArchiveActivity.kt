@@ -15,6 +15,8 @@ import android.widget.LinearLayout
 import android.widget.ListView
 import android.widget.TextView
 import java.io.File
+import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Browse any supported archive (.zip, .7z, .rar, .tar, .tar.gz, .tgz, .gz, .tar.xz)
@@ -22,6 +24,8 @@ import java.io.File
  */
 class ArchiveActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
+    private val ioPool = Executors.newSingleThreadExecutor()
+    private val loadGen = AtomicLong(0)
     private lateinit var archive: File
     private var password: String? = null
     private var allEntries: List<Zip.Entry> = emptyList()
@@ -67,12 +71,21 @@ class ArchiveActivity : Activity() {
         loadArchive()
     }
 
+    override fun onDestroy() {
+        loadGen.incrementAndGet()
+        ioPool.shutdownNow()
+        super.onDestroy()
+    }
+
     private fun loadArchive() {
+        val gen = loadGen.incrementAndGet()
         val (d, _) = progress(t("Reading archive", "جارٍ قراءة الأرشيف"))
-        Thread {
+        ioPool.execute {
             try {
                 val list = Zip.list(archive, password)
+                if (loadGen.get() != gen) return@execute
                 main.post {
+                    if (isFinishing || loadGen.get() != gen) { try { d.dismiss() } catch (_: Exception) {}; return@post }
                     d.dismiss()
                     allEntries = list
                     val files = list.filter { !it.dir }
@@ -82,7 +95,8 @@ class ArchiveActivity : Activity() {
                 }
             } catch (_: Zip.PasswordRequiredException) {
                 main.post {
-                    d.dismiss()
+                    try { d.dismiss() } catch (_: Exception) {}
+                    if (isFinishing || loadGen.get() != gen) return@post
                     ask(t("Password required", "كلمة المرور مطلوبة"), password = true) { pwd ->
                         password = pwd
                         loadArchive()
@@ -90,21 +104,23 @@ class ArchiveActivity : Activity() {
                 }
             } catch (e: Zip.UnsupportedArchiveException) {
                 main.post {
-                    d.dismiss()
+                    try { d.dismiss() } catch (_: Exception) {}
+                    if (isFinishing || loadGen.get() != gen) return@post
                     dialog().setTitle(archive.name).setMessage(e.message)
                         .setPositiveButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, archive); finish() }
                         .setNegativeButton(t("Close", "إغلاق")) { _, _ -> finish() }.show()
                 }
             } catch (_: Exception) {
                 main.post {
-                    d.dismiss()
+                    try { d.dismiss() } catch (_: Exception) {}
+                    if (isFinishing || loadGen.get() != gen) return@post
                     dialog().setTitle(archive.name)
                         .setMessage(t("Could not read this archive. It may be damaged or use an unsupported format.", "تعذّرت قراءة هذا الأرشيف. قد يكون تالفًا أو بصيغة غير مدعومة."))
                         .setPositiveButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, archive); finish() }
                         .setNegativeButton(t("Close", "إغلاق")) { _, _ -> finish() }.show()
                 }
             }
-        }.start()
+        }
     }
 
     private fun showFolder(p: String) {
@@ -146,11 +162,13 @@ class ArchiveActivity : Activity() {
             showFolder(n.fullPath)
             return
         }
+        val gen = loadGen.incrementAndGet()
         val (d, _) = progress(t("Opening ${n.name}", "جارٍ فتح ${n.name}"))
-        Thread {
+        ioPool.execute {
             val f = try { Zip.extractSingleToCache(this, archive, n.fullPath, password) } catch (_: Exception) { null }
             main.post {
-                d.dismiss()
+                try { d.dismiss() } catch (_: Exception) {}
+                if (isFinishing || loadGen.get() != gen) return@post
                 if (f == null) {
                     toast(t("Could not open this file", "تعذّر فتح هذا الملف"))
                 } else if (ViewerActivity.kind(f) != null) {
@@ -159,7 +177,7 @@ class ArchiveActivity : Activity() {
                     Fs.open(this, f)
                 }
             }
-        }.start()
+        }
     }
 
     private fun extractNode(n: Node) {

@@ -24,6 +24,15 @@ import java.util.Date
  * and full APK Analyzer (package name, version, min/targetSdk, permissions, signing cert SHA-256).
  */
 object Inspector {
+    private data class ApkMeta(
+        val appName: String,
+        val pkg: String,
+        val ver: String,
+        val sdk: String?,
+        val certSha: String,
+        val perms: List<String>
+    )
+
     fun show(a: Activity, f: File) {
         val main = Handler(Looper.getMainLooper())
         val cancelled = java.util.concurrent.atomic.AtomicBoolean(false)
@@ -161,44 +170,64 @@ object Inspector {
         // APK Analyzer
         if (f.extension.equals("apk", true)) {
             col.addView(a.label(t("APK Inspector", "فاحص APK"), 14f, C.GREEN, true).apply { setPadding(0, a.dp(10), 0, a.dp(4)) })
-            try {
-                val pm = a.packageManager
-                @Suppress("DEPRECATION")
-                val flags = PackageManager.GET_PERMISSIONS or PackageManager.GET_SIGNING_CERTIFICATES
-                @Suppress("DEPRECATION")
-                val pkgInfo: PackageInfo? = pm.getPackageArchiveInfo(f.absolutePath, flags)
-                if (pkgInfo != null) {
-                    val ai = pkgInfo.applicationInfo
-                    ai?.sourceDir = f.absolutePath
-                    ai?.publicSourceDir = f.absolutePath
-                    val appName = ai?.let { pm.getApplicationLabel(it).toString() } ?: f.nameWithoutExtension
-                    copyableRow(t("App", "التطبيق"), appName)
-                    copyableRow(t("Package", "الحزمة"), pkgInfo.packageName)
-                    copyableRow(t("Version", "الإصدار"), "${pkgInfo.versionName ?: "?"} (${pkgInfo.longVersionCode})")
-                    if (ai != null) {
-                        copyableRow("SDK", "min ${ai.minSdkVersion} · target ${ai.targetSdkVersion}")
-                    }
-                    val sigs = pkgInfo.signingInfo?.apkContentsSigners
-                    val certSha = sigs?.firstOrNull()?.let { sig ->
-                        MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
-                            .joinToString(":") { "%02X".format(it) }
-                    } ?: "—"
-                    copyableRow(t("Signing SHA-256", "بصمة التوقيع"), certSha)
-                    val perms = pkgInfo.requestedPermissions?.toList().orEmpty()
-                    col.addView(a.label(t("Permissions (${perms.size})", "الأذونات (${perms.size})"), 13f, C.TEXT, true).apply { setPadding(0, a.dp(6), 0, a.dp(2)) })
-                    if (perms.isEmpty()) {
-                        col.addView(a.label(t("None", "لا يوجد"), 12f, C.SUB))
-                    } else {
-                        col.addView(a.label(perms.joinToString("\n") { "• " + it.removePrefix("android.permission.") }, 11f, C.SUB).apply {
-                            setTextIsSelectable(true)
-                        })
-                    }
-                } else {
-                    col.addView(a.label(t("Could not parse APK", "تعذّر تحليل ملف APK"), 12f, C.RED))
+            val apkBox = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
+            apkBox.addView(a.label(t("Reading APK…", "جارٍ قراءة APK…"), 12f, C.SUB))
+            col.addView(apkBox)
+            val pm = a.packageManager
+            val apkPath = f.absolutePath
+            Thread {
+                val meta: ApkMeta? = try {
+                    @Suppress("DEPRECATION")
+                    val flags = PackageManager.GET_PERMISSIONS or PackageManager.GET_SIGNING_CERTIFICATES
+                    @Suppress("DEPRECATION")
+                    val pkgInfo: PackageInfo? = pm.getPackageArchiveInfo(apkPath, flags)
+                    if (pkgInfo != null) {
+                        val ai = pkgInfo.applicationInfo
+                        ai?.sourceDir = apkPath
+                        ai?.publicSourceDir = apkPath
+                        val appName = ai?.let { pm.getApplicationLabel(it).toString() } ?: f.nameWithoutExtension
+                        val sdk = ai?.let { "min ${it.minSdkVersion} · target ${it.targetSdkVersion}" }
+                        val sigs = pkgInfo.signingInfo?.apkContentsSigners
+                        val certSha = sigs?.firstOrNull()?.let { sig ->
+                            MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
+                                .joinToString(":") { "%02X".format(it) }
+                        } ?: "—"
+                        val perms = pkgInfo.requestedPermissions?.toList().orEmpty()
+                        ApkMeta(appName, pkgInfo.packageName, "${pkgInfo.versionName ?: "?"} (${pkgInfo.longVersionCode})", sdk, certSha, perms)
+                    } else null
+                } catch (_: Exception) {
+                    null
                 }
-            } catch (_: Exception) {
-                col.addView(a.label(t("Could not parse APK", "تعذّر تحليل ملف APK"), 12f, C.RED))
-            }
+                if (!cancelled.get()) {
+                    main.post {
+                        if (cancelled.get() || a.isFinishing) return@post
+                        apkBox.removeAllViews()
+                        fun addApkRow(title: String, value: String) {
+                            apkBox.addView(a.label("$title: $value", 12f, C.TEXT).apply {
+                                setPadding(0, a.dp(3), 0, a.dp(3))
+                                setTextIsSelectable(true)
+                            })
+                        }
+                        if (meta != null) {
+                            addApkRow(t("App", "التطبيق"), meta.appName)
+                            addApkRow(t("Package", "الحزمة"), meta.pkg)
+                            addApkRow(t("Version", "الإصدار"), meta.ver)
+                            meta.sdk?.let { addApkRow("SDK", it) }
+                            addApkRow(t("Signing SHA-256", "بصمة التوقيع"), meta.certSha)
+                            apkBox.addView(a.label(t("Permissions (${meta.perms.size})", "الأذونات (${meta.perms.size})"), 13f, C.TEXT, true).apply { setPadding(0, a.dp(6), 0, a.dp(2)) })
+                            if (meta.perms.isEmpty()) {
+                                apkBox.addView(a.label(t("None", "لا يوجد"), 12f, C.SUB))
+                            } else {
+                                apkBox.addView(a.label(meta.perms.joinToString("\n") { "• " + it.removePrefix("android.permission.") }, 11f, C.SUB).apply {
+                                    setTextIsSelectable(true)
+                                })
+                            }
+                        } else {
+                            apkBox.addView(a.label(t("Could not parse APK", "تعذّر تحليل ملف APK"), 12f, C.RED))
+                        }
+                    }
+                }
+            }.start()
         }
 
         val dlg = a.dialog()

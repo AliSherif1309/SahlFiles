@@ -25,14 +25,22 @@ import android.widget.TextView
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.Executors
 
 /** The private Vault screen: unlock with fingerprint or PIN, add / open / restore / delete hidden files. */
 class VaultActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
+    private val bg = Executors.newSingleThreadExecutor()
     private var pendingAdd: List<String> = emptyList()
     private var entries: List<Vault.Entry> = emptyList()
     private val adapter = Adapter()
     private var openingOther = false
+
+    private fun lockAsync() {
+        Vault.master = null
+        val appCtx = applicationContext
+        bg.execute { Vault.lock(appCtx) }
+    }
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -41,7 +49,7 @@ class VaultActivity : Activity() {
         pendingAdd = intent.getStringArrayListExtra("add") ?: emptyList()
         val timeout = Vault.autoLockMs(this)
         if (!Vault.unlocked || timeout == 0L || (Vault.backgroundedAt > 0L && System.currentTimeMillis() - Vault.backgroundedAt > timeout)) {
-            Vault.lock(this)
+            lockAsync()
         }
         Vault.backgroundedAt = 0L
         when {
@@ -57,7 +65,7 @@ class VaultActivity : Activity() {
         if (!openingOther && !isChangingConfigurations) {
             val timeout = Vault.autoLockMs(this)
             if (timeout == 0L) {
-                Vault.lock(this)
+                lockAsync()
                 finish()
             } else {
                 Vault.backgroundedAt = System.currentTimeMillis()
@@ -72,14 +80,18 @@ class VaultActivity : Activity() {
         if (!wasOther && Vault.unlocked && Vault.backgroundedAt > 0L) {
             val timeout = Vault.autoLockMs(this)
             if (timeout > 0L && System.currentTimeMillis() - Vault.backgroundedAt > timeout) {
-                Vault.lock(this)
+                lockAsync()
                 lockedScreen()
             }
             Vault.backgroundedAt = 0L
         }
     }
 
-    override fun onDestroy() { super.onDestroy(); if (!isChangingConfigurations && !openingOther) Vault.master = null }
+    override fun onDestroy() {
+        super.onDestroy()
+        if (!isChangingConfigurations && !openingOther) Vault.master = null
+        bg.shutdown()
+    }
 
     // ---------------------------------------------------------------- setup & unlock
 
@@ -204,7 +216,7 @@ class VaultActivity : Activity() {
 
     private fun opened() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(topBar(t("Vault", "الخزنة"), true, "⚙" to { settings() }, "🔒" to { Vault.lock(this); finish() }))
+        root.addView(topBar(t("Vault", "الخزنة"), true, "⚙" to { settings() }, "🔒" to { lockAsync(); finish() }))
         info = label("", 13f, C.SUB).apply { setPadding(dp(18), 0, dp(18), dp(6)) }
         root.addView(info)
         listView = ListView(this).apply {
@@ -236,10 +248,14 @@ class VaultActivity : Activity() {
         val (d, set) = progress(t("Encrypting", "جارٍ التشفير"))
         Thread {
             var bad = 0
+            val removed = ArrayList<File>()
             files.forEachIndexed { i, f ->
                 val ok = Vault.add(this, f.name, f.parent ?: "", f.inputStream()) { done -> set("${i + 1}/${files.size} · ${f.name}", (done * 100 / f.length().coerceAtLeast(1)).toInt()) }
-                if (ok) f.delete() else bad++
+                if (ok) {
+                    if (f.delete()) removed.add(f)
+                } else bad++
             }
+            if (removed.isNotEmpty()) Fs.notifyMediaChanged(this, removed)
             main.post {
                 d.dismiss(); reload()
                 toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Moved into the Vault ✓", "تم النقل إلى الخزنة ✓"))
@@ -327,9 +343,14 @@ class VaultActivity : Activity() {
                 dialog().setTitle(t("Added ${added.size} files ✓", "تمت إضافة ${added.size} ملف ✓"))
                     .setMessage(t("Delete the originals so they are only in the Vault?", "حذف الملفات الأصلية لتبقى في الخزنة فقط؟"))
                     .setPositiveButton(t("Delete originals", "حذف الأصل")) { _, _ ->
-                        var bad = 0
-                        for (u in added) if (!(try { DocumentsContract.deleteDocument(contentResolver, u) } catch (_: Exception) { false })) bad++
-                        if (bad > 0) toast(t("$bad originals could not be deleted — remove them yourself", "تعذّر حذف $bad ملف أصلي — احذفها بنفسك"))
+                        val cr = contentResolver
+                        bg.execute {
+                            var bad = 0
+                            for (u in added) if (!(try { DocumentsContract.deleteDocument(cr, u) } catch (_: Exception) { false })) bad++
+                            if (bad > 0) main.post {
+                                if (!isFinishing) toast(t("$bad originals could not be deleted — remove them yourself", "تعذّر حذف $bad ملف أصلي — احذفها بنفسك"))
+                            }
+                        }
                     }
                     .setNegativeButton(t("Keep them", "إبقاؤها"), null).show()
             }
@@ -345,11 +366,26 @@ class VaultActivity : Activity() {
                 1 -> {
                     val dest = File(e.from).takeIf { e.from.isNotEmpty() && it.isDirectory && it.canWrite() } ?: Fs.received.apply { mkdirs() }
                     decryptTo(e, Fs.freeName(dest, Fs.cleanName(e.name))) { f ->
-                        Vault.remove(this, e); reload()
-                        toast(t("Restored to ", "تمت الاستعادة إلى ") + f.parent?.removePrefix(Fs.root.absolutePath))
+                        val appCtx = applicationContext
+                        bg.execute {
+                            Vault.remove(appCtx, e)
+                            Fs.notifyMediaChanged(appCtx, listOf(f))
+                            main.post {
+                                if (!isFinishing) {
+                                    reload()
+                                    toast(t("Restored to ", "تمت الاستعادة إلى ") + f.parent?.removePrefix(Fs.root.absolutePath))
+                                }
+                            }
+                        }
                     }
                 }
-                2 -> confirm(t("Delete forever?", "حذف نهائي؟"), e.name, t("Delete", "حذف")) { Vault.remove(this, e); reload() }
+                2 -> confirm(t("Delete forever?", "حذف نهائي؟"), e.name, t("Delete", "حذف")) {
+                    val appCtx = applicationContext
+                    bg.execute {
+                        Vault.remove(appCtx, e)
+                        main.post { if (!isFinishing) reload() }
+                    }
+                }
             }
         }.show()
     }

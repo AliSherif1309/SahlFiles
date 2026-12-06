@@ -1,6 +1,8 @@
 package com.sahl.files
 
 import android.app.Activity
+import android.os.Handler
+import android.os.Looper
 import android.text.Editable
 import android.text.InputType
 import android.text.TextWatcher
@@ -19,12 +21,75 @@ import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.UUID
+import java.util.concurrent.Executors
 
 /**
  * Batch Rename Tool: Find & Replace, Sequential Numbering, Date Prefix/Suffix,
  * and Case Normalization with a live Before -> After preview and safe two-pass rename.
  */
 object BatchRename {
+    private val worker = Executors.newSingleThreadExecutor()
+
+    /** Returns the set of source files whose target name clashes with another target or an existing non-source file. */
+    fun findConflicts(pairs: List<Pair<File, String>>, allSources: Collection<File>): Set<File> {
+        val counts = pairs.groupingBy { it.second.lowercase() }.eachCount()
+        val sourcePaths = allSources.map { it.absolutePath }.toSet()
+        val clashes = HashSet<File>()
+        for ((f, newName) in pairs) {
+            val target = File(f.parentFile, newName)
+            if ((counts[newName.lowercase()] ?: 0) > 1 || (target.exists() && target.absolutePath !in sourcePaths)) {
+                clashes.add(f)
+            }
+        }
+        return clashes
+    }
+
+    /**
+     * Executes a safe two-pass rename via temporary hidden names.
+     * If any rename fails in pass 1 or pass 2, all prior renames are rolled back cleanly so no `.sahl_ren_*` files remain.
+     */
+    fun executeTwoPass(
+        toRename: List<Pair<File, String>>,
+        renameOp: (File, File) -> Boolean = { src, dst -> src.renameTo(dst) }
+    ): Boolean {
+        if (toRename.isEmpty()) return true
+        val token = UUID.randomUUID().toString().take(8)
+        // Triple(originalSrc, tempFile, finalDst)
+        val pass1 = ArrayList<Triple<File, File, File>>(toRename.size)
+        for ((idx, pair) in toRename.withIndex()) {
+            val (src, finalName) = pair
+            val tmp = File(src.parentFile, ".sahl_ren_${token}_$idx")
+            val dst = File(src.parentFile, finalName)
+            if (renameOp(src, tmp)) {
+                pass1.add(Triple(src, tmp, dst))
+            } else {
+                // Roll back pass 1 in reverse order
+                for ((orig, t, _) in pass1.asReversed()) {
+                    renameOp(t, orig)
+                }
+                return false
+            }
+        }
+        val pass2Done = ArrayList<Triple<File, File, File>>(pass1.size)
+        for (i in pass1.indices) {
+            val item = pass1[i]
+            val (_, tmp, dst) = item
+            if (renameOp(tmp, dst)) {
+                pass2Done.add(item)
+            } else {
+                // Roll back completed pass 2 entries to temp, then all to original
+                for ((_, t, d) in pass2Done.asReversed()) {
+                    renameOp(d, t)
+                }
+                for ((orig, t, _) in pass1.asReversed()) {
+                    renameOp(t, orig)
+                }
+                return false
+            }
+        }
+        return true
+    }
+
     fun show(a: Activity, files: List<File>, onDone: () -> Unit) {
         if (files.isEmpty()) return
         val sorted = files.sortedBy { it.name.lowercase() }
@@ -148,13 +213,9 @@ object BatchRename {
         fun refreshPreview() {
             val pairs = computeNames()
             previewBox.removeAllViews()
-            val counts = pairs.groupingBy { it.second.lowercase() }.eachCount()
-            val sourcePaths = sorted.map { it.absolutePath }.toSet()
-            var conflicts = 0
+            val clashes = findConflicts(pairs, sorted)
             pairs.take(40).forEach { (f, newName) ->
-                val target = File(f.parentFile, newName)
-                val clash = (counts[newName.lowercase()] ?: 0) > 1 || (target.exists() && target.absolutePath !in sourcePaths)
-                if (clash) conflicts++
+                val clash = f in clashes
                 val tv = a.label("${f.name}  →  $newName", 12f, if (clash) C.RED else C.TEXT).apply {
                     setPadding(0, a.dp(3), 0, a.dp(3))
                 }
@@ -163,6 +224,7 @@ object BatchRename {
             if (pairs.size > 40) {
                 previewBox.addView(a.label("… +${pairs.size - 40}", 12f, C.SUB))
             }
+            val conflicts = clashes.size
             previewTitle.text = if (conflicts > 0) t("Preview ($conflicts conflicts)", "معاينة ($conflicts تعارض)") else t("Preview (${pairs.size} items)", "معاينة (${pairs.size} عنصر)")
         }
 
@@ -197,39 +259,28 @@ object BatchRename {
             .setView(scroll)
             .setPositiveButton(t("Rename", "تسمية")) { _, _ ->
                 val pairs = computeNames()
-                val counts = pairs.groupingBy { it.second.lowercase() }.eachCount()
-                val sourcePaths = sorted.map { it.absolutePath }.toSet()
-                val hasClash = pairs.any { (f, n) ->
-                    val target = File(f.parentFile, n)
-                    (counts[n.lowercase()] ?: 0) > 1 || (target.exists() && target.absolutePath !in sourcePaths)
-                }
-                if (hasClash) {
+                if (findConflicts(pairs, sorted).isNotEmpty()) {
                     a.toast(t("Resolve name conflicts first", "عالج تعارض الأسماء أولًا"))
                     return@setPositiveButton
                 }
                 val toRename = pairs.filter { (f, n) -> f.name != n }
                 if (toRename.isEmpty()) { a.toast(t("Nothing changed", "لم يتغير شيء")); return@setPositiveButton }
-                val token = UUID.randomUUID().toString().take(8)
-                val temps = ArrayList<Pair<File, File>>()
-                var ok = true
-                for ((idx, pair) in toRename.withIndex()) {
-                    val (src, finalName) = pair
-                    val tmp = File(src.parentFile, ".sahl_ren_${token}_$idx")
-                    if (src.renameTo(tmp)) {
-                        temps.add(tmp to File(src.parentFile, finalName))
-                    } else {
-                        ok = false
-                        break
+                val appCtx = a.applicationContext
+                val main = Handler(Looper.getMainLooper())
+                worker.execute {
+                    val ok = executeTwoPass(toRename)
+                    if (ok) {
+                        val affected = toRename.flatMap { (src, newName) -> listOf(src, File(src.parentFile, newName)) }
+                        Fs.notifyMediaChanged(appCtx, affected)
+                    }
+                    main.post {
+                        if (!a.isFinishing) {
+                            a.toast(if (ok) t("Renamed ${toRename.size} items ✓", "تمت إعادة تسمية ${toRename.size} عنصر ✓")
+                                    else t("Some items could not be renamed", "تعذّرت إعادة تسمية بعض العناصر"))
+                            onDone()
+                        }
                     }
                 }
-                if (ok) {
-                    for ((tmp, dst) in temps) {
-                        if (!tmp.renameTo(dst)) ok = false
-                    }
-                }
-                a.toast(if (ok) t("Renamed ${toRename.size} items ✓", "تمت إعادة تسمية ${toRename.size} عنصر ✓")
-                        else t("Some items could not be renamed", "تعذّرت إعادة تسمية بعض العناصر"))
-                onDone()
             }
             .setNegativeButton(t("Cancel", "إلغاء"), null)
             .show()

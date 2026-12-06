@@ -4,6 +4,7 @@ import android.app.Activity
 import android.content.ClipData
 import android.content.Context
 import android.content.Intent
+import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
 import android.webkit.MimeTypeMap
@@ -11,6 +12,8 @@ import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.File
+import java.nio.file.Files
+import java.util.UUID
 
 enum class ConflictAction { OVERWRITE, SKIP, KEEP_BOTH, CANCEL }
 
@@ -24,6 +27,21 @@ object Fs {
     private val aud = setOf("mp3", "m4a", "ogg", "wav", "flac", "aac", "opus", "amr")
     fun isImage(f: File) = f.extension.lowercase() in img
     fun isVideo(f: File) = f.extension.lowercase() in vid
+
+    fun isSymlink(f: File): Boolean = try {
+        Files.isSymbolicLink(f.toPath())
+    } catch (_: Exception) {
+        false
+    }
+
+    /** Notifies Android MediaStore so Gallery and media apps reflect file changes immediately. */
+    fun notifyMediaChanged(context: Context, files: Collection<File>) {
+        val paths = files.map { it.absolutePath }.distinct().toTypedArray()
+        if (paths.isEmpty()) return
+        try {
+            MediaScannerConnection.scanFile(context.applicationContext, paths, null, null)
+        } catch (_: Exception) {}
+    }
 
     fun icon(f: File): String = if (f.isDirectory) "📁" else when (f.extension.lowercase()) {
         in img -> "🖼"; in vid -> "🎬"; in aud -> "🎵"
@@ -84,8 +102,29 @@ object Fs {
         return f
     }
 
-    fun sizeOf(f: File): Long = if (f.isDirectory) (f.listFiles() ?: emptyArray()).sumOf { sizeOf(it) } else f.length()
-    fun countIn(f: File): Int = if (f.isDirectory) (f.listFiles() ?: emptyArray()).sumOf { countIn(it) } else 1
+    fun sizeOf(f: File): Long {
+        val visited = HashSet<String>()
+        fun walk(cur: File): Long {
+            if (isSymlink(cur)) return 0L
+            if (!cur.isDirectory) return cur.length()
+            val canon = try { cur.canonicalPath } catch (_: Exception) { cur.absolutePath }
+            if (!visited.add(canon)) return 0L
+            return (cur.listFiles() ?: emptyArray()).sumOf { walk(it) }
+        }
+        return walk(f)
+    }
+
+    fun countIn(f: File): Int {
+        val visited = HashSet<String>()
+        fun walk(cur: File): Int {
+            if (isSymlink(cur)) return 0
+            if (!cur.isDirectory) return 1
+            val canon = try { cur.canonicalPath } catch (_: Exception) { cur.absolutePath }
+            if (!visited.add(canon)) return 0
+            return (cur.listFiles() ?: emptyArray()).sumOf { walk(it) }
+        }
+        return walk(f)
+    }
 
     /** Copies [src] to [dst] with size verification, pause/cancel support, and byte progress. */
     fun copyVerified(
@@ -96,8 +135,9 @@ object Fs {
         onBytes: (Long) -> Unit = {}
     ): Boolean {
         val buf = ByteArray(512 * 1024)
+        val visited = HashSet<String>()
         fun copyFile(a: File, b: File): Boolean {
-            if (isCancelled()) return false
+            if (isCancelled() || isSymlink(a)) return !isCancelled()
             b.parentFile?.mkdirs()
             var copied = 0L
             try {
@@ -131,16 +171,37 @@ object Fs {
         }
         fun copyDir(a: File, b: File): Boolean {
             if (isCancelled()) return false
+            if (isSymlink(a)) return true
+            val canon = try { a.canonicalPath } catch (_: Exception) { a.absolutePath }
+            if (!visited.add(canon)) return true
             if (!b.exists() && !b.mkdirs()) return false
             var allOk = true
             for (c in a.listFiles() ?: emptyArray()) {
                 if (isCancelled()) return false
+                if (isSymlink(c)) continue
                 val childOk = if (c.isDirectory) copyDir(c, File(b, c.name)) else copyFile(c, File(b, c.name))
                 if (!childOk) allOk = false
             }
             return allOk && !isCancelled()
         }
         return if (src.isDirectory) copyDir(src, dst) else copyFile(src, dst)
+    }
+
+    /** Atomically replaces [existing] with [staged], backing up [existing] and restoring on failure. */
+    private fun swapReplace(staged: File, existing: File): Boolean {
+        val parent = existing.parentFile ?: return false
+        val backup = File(parent, ".sahl_bak_${UUID.randomUUID().toString().take(8)}")
+        if (!existing.renameTo(backup)) {
+            staged.deleteRecursively()
+            return false
+        }
+        if (staged.renameTo(existing)) {
+            backup.deleteRecursively()
+            return true
+        }
+        backup.renameTo(existing)
+        staged.deleteRecursively()
+        return false
     }
 
     /** Copies (or moves) [src] into [dstDir]. [tick] gets the file name and bytes done so far. */
@@ -156,18 +217,19 @@ object Fs {
         var ok = true
         var done = 0L
         val buf = ByteArray(512 * 1024)
+        val visited = HashSet<String>()
 
-        fun copyFileVerified(a: File, b: File, deleteSrc: Boolean): Boolean {
+        fun copyFileToDest(a: File, destFile: File): Boolean {
             if (isCancelled()) return false
-            b.parentFile?.mkdirs()
+            destFile.parentFile?.mkdirs()
             try {
                 a.inputStream().use { i ->
-                    b.outputStream().use { o ->
+                    destFile.outputStream().use { o ->
                         while (true) {
                             waitIfPaused()
                             if (isCancelled()) {
                                 try { o.close() } catch (_: Exception) {}
-                                b.delete()
+                                destFile.delete()
                                 return false
                             }
                             val n = i.read(buf)
@@ -178,26 +240,48 @@ object Fs {
                         }
                     }
                 }
-                if (isCancelled() || !b.exists() || b.length() != a.length()) {
-                    b.delete()
+                if (isCancelled() || !destFile.exists() || destFile.length() != a.length()) {
+                    destFile.delete()
                     return false
                 }
-                b.setLastModified(a.lastModified())
-                if (deleteSrc) a.delete()
+                destFile.setLastModified(a.lastModified())
                 return true
             } catch (_: Exception) {
-                b.delete()
+                destFile.delete()
                 return false
             }
         }
 
+        fun copyFileVerified(a: File, b: File, deleteSrc: Boolean): Boolean {
+            if (isCancelled()) return false
+            if (isSymlink(a)) return true
+            val parent = b.parentFile
+            if (b.exists() && parent != null) {
+                val tmp = File(parent, ".sahl_tmp_${UUID.randomUUID().toString().take(8)}")
+                if (!copyFileToDest(a, tmp)) {
+                    tmp.delete()
+                    return false
+                }
+                if (!swapReplace(tmp, b)) return false
+                if (deleteSrc) a.delete()
+                return true
+            }
+            if (!copyFileToDest(a, b)) return false
+            if (deleteSrc) a.delete()
+            return true
+        }
+
         fun copyAny(a: File, b: File, deleteSrc: Boolean): Boolean {
             if (isCancelled()) return false
+            if (isSymlink(a)) return true
             if (a.isDirectory) {
+                val canon = try { a.canonicalPath } catch (_: Exception) { a.absolutePath }
+                if (!visited.add(canon)) return true
                 if (!b.exists() && !b.mkdirs()) return false
                 var allOk = true
                 for (child in a.listFiles() ?: emptyArray()) {
                     if (isCancelled()) return false
+                    if (isSymlink(child)) continue
                     if (!copyAny(child, File(b, child.name), deleteSrc)) allOk = false
                 }
                 if (deleteSrc && allOk && !isCancelled() && (a.listFiles()?.isEmpty() != false)) {
@@ -208,14 +292,18 @@ object Fs {
             return copyFileVerified(a, b, deleteSrc)
         }
 
+        val dstCanon = try { dstDir.canonicalPath } catch (_: Exception) { dstDir.absolutePath }
+
         for (s in src) {
             if (isCancelled()) return false
             try {
-                if (dstDir.absolutePath == s.absolutePath || dstDir.absolutePath.startsWith(s.absolutePath + "/")) {
+                val srcCanon = try { s.canonicalPath } catch (_: Exception) { s.absolutePath }
+                if (dstCanon == srcCanon || dstCanon.startsWith(srcCanon + File.separator)) {
                     ok = false
                     continue
                 }
                 val existing = File(dstDir, s.name)
+                var overwriteExisting = false
                 val target: File = if (existing.exists()) {
                     if (conflictResolver != null) {
                         when (conflictResolver(s, existing)) {
@@ -223,10 +311,9 @@ object Fs {
                             ConflictAction.CANCEL -> return false
                             ConflictAction.KEEP_BOTH -> freeName(dstDir, s.name)
                             ConflictAction.OVERWRITE -> {
-                                if (s.absolutePath == existing.absolutePath) continue
-                                if (existing.isDirectory != s.isDirectory || !s.isDirectory) {
-                                    existing.deleteRecursively()
-                                }
+                                val existingCanon = try { existing.canonicalPath } catch (_: Exception) { existing.absolutePath }
+                                if (srcCanon == existingCanon) continue
+                                overwriteExisting = true
                                 existing
                             }
                         }
@@ -236,6 +323,25 @@ object Fs {
                 } else {
                     existing
                 }
+
+                if (overwriteExisting && (!s.isDirectory || existing.isDirectory != s.isDirectory)) {
+                    // Safe OVERWRITE: stage to sibling temp first, verify completely, then swap
+                    val tmp = File(dstDir, ".sahl_tmp_${UUID.randomUUID().toString().take(8)}")
+                    val stagedOk = copyAny(s, tmp, deleteSrc = false)
+                    if (!stagedOk || isCancelled()) {
+                        tmp.deleteRecursively()
+                        if (isCancelled()) return false
+                        ok = false
+                        continue
+                    }
+                    if (!swapReplace(tmp, existing)) {
+                        ok = false
+                        continue
+                    }
+                    if (move) s.deleteRecursively()
+                    continue
+                }
+
                 if (move && !target.exists() && s.renameTo(target)) {
                     done += sizeOf(target)
                     tick(target.name, done)
@@ -252,7 +358,15 @@ object Fs {
     /** Every file under [f], with its path relative to f's parent ("Folder/sub/x.jpg"). */
     fun walkFiles(f: File): List<Pair<File, String>> {
         val base = f.parentFile?.absolutePath?.length?.plus(1) ?: 0
-        return f.walkTopDown().filter { it.isFile }.map { it to it.absolutePath.substring(base) }.toList()
+        val visited = HashSet<String>()
+        return f.walkTopDown()
+            .onEnter { dir ->
+                if (isSymlink(dir)) false
+                else visited.add(try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath })
+            }
+            .filter { it.isFile && !isSymlink(it) }
+            .map { it to it.absolutePath.substring(base) }
+            .toList()
     }
 }
 
@@ -271,10 +385,23 @@ object Trash {
         val now = System.currentTimeMillis()
         val target = File(dir, "${now}_${f.name}")
         val ok = f.renameTo(target) || run {
-            // other storage (USB / SD): copy into a private temp folder, then rename into place
-            val tmp = File(dir, ".tmp$now").apply { mkdirs() }
-            val copied = Fs.transfer(listOf(f), tmp, true) { _, _ -> } && File(tmp, f.name).renameTo(target)
-            tmp.deleteRecursively(); copied
+            // other storage (USB / SD): copy (not move) into a private temp folder, verify rename into place, THEN delete source and temp
+            val tmp = File(dir, ".tmp_${now}_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
+            val copied = Fs.transfer(listOf(f), tmp, move = false) { _, _ -> }
+            if (!copied) {
+                tmp.deleteRecursively()
+                false
+            } else {
+                val staged = File(tmp, f.name)
+                val renamed = staged.exists() && staged.renameTo(target)
+                if (renamed) {
+                    f.deleteRecursively()
+                    tmp.deleteRecursively()
+                    true
+                } else {
+                    false
+                }
+            }
         }
         if (ok) synchronized(lock) {
             val all = readIndexUnsafe().toMutableList()
