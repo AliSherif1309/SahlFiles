@@ -126,7 +126,7 @@ class ShareService : Service(), Lan.Events {
     }
 
     override fun message(from: String, text: String) {
-        Lan.recordHistory(this, "in", from, "💬 " + text.take(60), text.length.toLong(), "")
+        Lan.recordHistory(this, "in", from, t("Message: ", "رسالة: ") + text.take(60), text.length.toLong(), "")
         main.post {
             val u = ui
             if (u != null) u.message(from, text)

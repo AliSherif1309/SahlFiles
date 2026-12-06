@@ -72,51 +72,46 @@ object Inspector {
             addView(a.button(t("Copy MD5", "نسخ MD5"), false) {
                 if (md5Val.isNotEmpty()) {
                     a.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("MD5", md5Val))
-                    a.toast(t("MD5 copied ✓", "تم نسخ MD5 ✓"))
+                    a.toast(t("MD5 copied", "تم نسخ MD5"))
                 }
             }, lp(LinearLayout.LayoutParams.WRAP_CONTENT).margins(a, r = 8))
             addView(a.button(t("Copy SHA-256", "نسخ SHA-256"), false) {
                 if (shaVal.isNotEmpty()) {
                     a.getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("SHA-256", shaVal))
-                    a.toast(t("SHA-256 copied ✓", "تم نسخ SHA-256 ✓"))
+                    a.toast(t("SHA-256 copied", "تم نسخ SHA-256"))
                 }
             })
         }
         col.addView(copyRow)
 
-        val expectedEt = EditText(a).apply {
+        val expectedEt = SahlUi.sahlInput(
+            a,
             hint = t("Paste expected MD5 or SHA-256 to verify…", "الصق MD5 أو SHA-256 المتوقع للتحقق…")
-            textSize = 13f
-            setTextColor(C.TEXT)
-            setHintTextColor(C.SUB)
+        ).apply { textSize = 13f }
+        val badgeBox = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL
+            setPadding(0, a.dp(8), 0, a.dp(8))
         }
-        val badgeTv = a.label("", 13f, C.SUB, true).apply { setPadding(0, a.dp(2), 0, a.dp(8)) }
-        col.addView(expectedEt)
-        col.addView(badgeTv)
+        col.addView(expectedEt, lp().margins(a, tp = 4))
+        col.addView(badgeBox)
 
         fun updateBadge() {
+            badgeBox.removeAllViews()
             val exp = expectedEt.text.toString().trim().lowercase()
-            if (exp.isEmpty()) {
-                badgeTv.text = ""
-                return
-            }
+            if (exp.isEmpty()) return
             if (md5Val.isEmpty() && shaVal.isEmpty()) {
-                badgeTv.text = t("Computing hashes…", "جارٍ الحساب…")
-                badgeTv.setTextColor(C.SUB)
+                badgeBox.addView(SahlUi.statusPill(a, t("Computing hashes…", "جارٍ الحساب…"), C.BG, C.SUB))
                 return
             }
             when {
                 exp == md5Val.lowercase() -> {
-                    badgeTv.text = t("✓ Match (MD5)", "✓ متطابق (MD5)")
-                    badgeTv.setTextColor(C.GREEN)
+                    badgeBox.addView(SahlUi.statusPill(a, t("Match (MD5)", "متطابق (MD5)"), C.SEL, C.GREEN, R.drawable.ic_sahl_check))
                 }
                 exp == shaVal.lowercase() -> {
-                    badgeTv.text = t("✓ Match (SHA-256)", "✓ متطابق (SHA-256)")
-                    badgeTv.setTextColor(C.GREEN)
+                    badgeBox.addView(SahlUi.statusPill(a, t("Match (SHA-256)", "متطابق (SHA-256)"), C.SEL, C.GREEN, R.drawable.ic_sahl_check))
                 }
                 else -> {
-                    badgeTv.text = t("✕ Mismatch", "✕ غير متطابق")
-                    badgeTv.setTextColor(C.RED)
+                    badgeBox.addView(SahlUi.statusPill(a, t("Mismatch", "غير متطابق"), 0x22C0392B, C.RED, R.drawable.ic_sahl_close))
                 }
             }
         }
@@ -186,7 +181,10 @@ object Inspector {
                         ai?.sourceDir = apkPath
                         ai?.publicSourceDir = apkPath
                         val appName = ai?.let { pm.getApplicationLabel(it).toString() } ?: f.nameWithoutExtension
-                        val sdk = ai?.let { "min ${it.minSdkVersion} · target ${it.targetSdkVersion}" }
+                        val sdk = ai?.let {
+                            t("min ${it.minSdkVersion} · target ${it.targetSdkVersion}",
+                              "الأدنى ${it.minSdkVersion} · المستهدف ${it.targetSdkVersion}")
+                        }
                         val sigs = pkgInfo.signingInfo?.apkContentsSigners
                         val certSha = sigs?.firstOrNull()?.let { sig ->
                             MessageDigest.getInstance("SHA-256").digest(sig.toByteArray())
@@ -212,7 +210,7 @@ object Inspector {
                             addApkRow(t("App", "التطبيق"), meta.appName)
                             addApkRow(t("Package", "الحزمة"), meta.pkg)
                             addApkRow(t("Version", "الإصدار"), meta.ver)
-                            meta.sdk?.let { addApkRow("SDK", it) }
+                            meta.sdk?.let { addApkRow(t("SDK", "حزمة SDK"), it) }
                             addApkRow(t("Signing SHA-256", "بصمة التوقيع"), meta.certSha)
                             apkBox.addView(a.label(t("Permissions (${meta.perms.size})", "الأذونات (${meta.perms.size})"), 13f, C.TEXT, true).apply { setPadding(0, a.dp(6), 0, a.dp(2)) })
                             if (meta.perms.isEmpty()) {
@@ -230,15 +228,15 @@ object Inspector {
             }.start()
         }
 
-        val dlg = a.dialog()
-            .setTitle(f.name)
-            .setView(ScrollView(a).apply { addView(col) })
-            .setPositiveButton(t("OK", "موافق"), null)
-        if (f.extension.equals("apk", true)) {
-            dlg.setNeutralButton(t("Install / Open", "تثبيت / فتح")) { _, _ -> Fs.open(a, f) }
-        }
-        val created = dlg.create()
-        created.setOnDismissListener { cancelled.set(true) }
-        created.show()
+        val isApk = f.extension.equals("apk", true)
+        val dlg = SahlUi.sahlBottomSheet(
+            a = a,
+            title = f.name,
+            content = col,
+            positiveText = t("OK", "موافق"),
+            neutralText = if (isApk) t("Install / Open", "تثبيت / فتح") else null,
+            onNeutral = if (isApk) { _ -> Fs.open(a, f) } else null
+        )
+        dlg.setOnDismissListener { cancelled.set(true) }
     }
 }

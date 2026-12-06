@@ -97,29 +97,25 @@ object BatchRename {
 
         val root = LinearLayout(a).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(a.dp(16), a.dp(8), a.dp(16), a.dp(8))
+            setPadding(a.dp(4), a.dp(4), a.dp(4), a.dp(4))
         }
 
-        fun field(hint: String, initial: String = "", numeric: Boolean = false) = EditText(a).apply {
-            this.hint = hint
-            setText(initial)
-            textSize = 14f
-            setTextColor(C.TEXT)
-            setHintTextColor(C.SUB)
-            if (numeric) inputType = InputType.TYPE_CLASS_NUMBER
-        }
+        fun field(hint: String, initial: String = "", numeric: Boolean = false) =
+            SahlUi.sahlInput(a, hint = hint, initial = initial, numeric = numeric).apply { textSize = 14f }
 
         val findEt = field(t("Find text…", "بحث عن نص…"))
         val replEt = field(t("Replace with…", "استبدال بـ…"))
         val ignoreCaseCb = CheckBox(a).apply {
             text = t("Ignore case", "تجاهل حالة الأحرف")
             setTextColor(C.TEXT)
+            SahlUi.applyFont(this)
             isChecked = true
         }
 
         val seqCb = CheckBox(a).apply {
             text = t("Sequential numbering", "ترقيم تسلسلي")
             setTextColor(C.TEXT)
+            SahlUi.applyFont(this)
         }
         val seqPrefixEt = field(t("Prefix (e.g. Invoice_)", "بادئة (مثل Invoice_)"))
         val seqStartEt = field(t("Start", "البداية"), "1", numeric = true)
@@ -158,11 +154,11 @@ object BatchRename {
         val previewTitle = a.label(t("Preview", "معاينة"), 14f, C.GREEN, true).apply { setPadding(0, a.dp(10), 0, a.dp(4)) }
         val previewBox = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
 
-        root.addView(findEt)
-        root.addView(replEt)
+        root.addView(findEt, lp().margins(a, b = 6))
+        root.addView(replEt, lp().margins(a, b = 4))
         root.addView(ignoreCaseCb)
         root.addView(seqCb)
-        root.addView(seqRow)
+        root.addView(seqRow, lp().margins(a, tp = 6))
         root.addView(dateSp, lp().margins(a, tp = 6))
         root.addView(caseSp, lp().margins(a, tp = 6))
         root.addView(previewTitle)
@@ -216,10 +212,17 @@ object BatchRename {
             val clashes = findConflicts(pairs, sorted)
             pairs.take(40).forEach { (f, newName) ->
                 val clash = f in clashes
-                val tv = a.label("${f.name}  →  $newName", 12f, if (clash) C.RED else C.TEXT).apply {
+                val color = if (clash) C.RED else C.TEXT
+                val itemRow = LinearLayout(a).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
                     setPadding(0, a.dp(3), 0, a.dp(3))
+                    addView(a.label(f.name, 12f, C.SUB), lp(LinearLayout.LayoutParams.WRAP_CONTENT))
+                    addView(SahlUi.iconView(a, R.drawable.ic_sahl_chevron_end, 14, if (clash) C.RED else C.GREEN),
+                        LinearLayout.LayoutParams(a.dp(14), a.dp(14)).apply { marginStart = a.dp(4); marginEnd = a.dp(4) })
+                    addView(a.label(newName, 12f, color, clash), lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
                 }
-                previewBox.addView(tv)
+                previewBox.addView(itemRow)
             }
             if (pairs.size > 40) {
                 previewBox.addView(a.label("… +${pairs.size - 40}", 12f, C.SUB))
@@ -254,17 +257,19 @@ object BatchRename {
 
         refreshPreview()
 
-        val scroll = ScrollView(a).apply { addView(root) }
-        a.dialog().setTitle(t("Batch Rename (${files.size})", "إعادة تسمية جماعية (${files.size})"))
-            .setView(scroll)
-            .setPositiveButton(t("Rename", "تسمية")) { _, _ ->
+        SahlUi.sahlBottomSheet(
+            a = a,
+            title = t("Batch Rename (${files.size})", "إعادة تسمية جماعية (${files.size})"),
+            content = root,
+            positiveText = t("Rename", "تسمية"),
+            onPositive = {
                 val pairs = computeNames()
                 if (findConflicts(pairs, sorted).isNotEmpty()) {
                     a.toast(t("Resolve name conflicts first", "عالج تعارض الأسماء أولًا"))
-                    return@setPositiveButton
+                    return@sahlBottomSheet
                 }
                 val toRename = pairs.filter { (f, n) -> f.name != n }
-                if (toRename.isEmpty()) { a.toast(t("Nothing changed", "لم يتغير شيء")); return@setPositiveButton }
+                if (toRename.isEmpty()) { a.toast(t("Nothing changed", "لم يتغير شيء")); return@sahlBottomSheet }
                 val appCtx = a.applicationContext
                 val main = Handler(Looper.getMainLooper())
                 worker.execute {
@@ -275,14 +280,14 @@ object BatchRename {
                     }
                     main.post {
                         if (!a.isFinishing) {
-                            a.toast(if (ok) t("Renamed ${toRename.size} items ✓", "تمت إعادة تسمية ${toRename.size} عنصر ✓")
+                            a.toast(if (ok) t("Renamed ${toRename.size} items", "تمت إعادة تسمية ${toRename.size} عنصر")
                                     else t("Some items could not be renamed", "تعذّرت إعادة تسمية بعض العناصر"))
                             onDone()
                         }
                     }
                 }
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null)
-            .show()
+            },
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 }

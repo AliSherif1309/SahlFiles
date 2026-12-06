@@ -43,13 +43,7 @@ object Fs {
         } catch (_: Exception) {}
     }
 
-    fun icon(f: File): String = if (f.isDirectory) "📁" else when (f.extension.lowercase()) {
-        in img -> "🖼"; in vid -> "🎬"; in aud -> "🎵"
-        "pdf" -> "📕"; "apk", "apks", "xapk" -> "📦"
-        "zip", "rar", "7z", "tar", "gz" -> "🗜"
-        "doc", "docx", "odt" -> "📘"; "xls", "xlsx", "csv" -> "📗"; "ppt", "pptx" -> "📙"
-        else -> "📄"
-    }
+    fun icon(f: File): Int = iconRes(f)
 
     fun iconRes(f: File): Int = if (f.isDirectory) R.drawable.ic_sahl_folder else when (f.extension.lowercase()) {
         in img -> R.drawable.ic_sahl_image

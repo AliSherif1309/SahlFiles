@@ -48,8 +48,8 @@ class ArchiveActivity : Activity() {
 
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL; setBackgroundColor(C.BG) }
         root.addView(topBar(archive.name, true,
-            "⬇" to { extractAll() },
-            "↗" to { Fs.open(this, archive) }))
+            R.drawable.ic_sahl_download to { extractAll() },
+            R.drawable.ic_sahl_open_in to { Fs.open(this, archive) }))
 
         pathTv = label("", 13f, C.GREEN, true).apply {
             setPadding(dp(18), dp(4), dp(18), dp(2)); maxLines = 1; ellipsize = TextUtils.TruncateAt.START
@@ -69,6 +69,11 @@ class ArchiveActivity : Activity() {
         root.applySafeInsets()
 
         loadArchive()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
     }
 
     override fun onDestroy() {
@@ -106,18 +111,29 @@ class ArchiveActivity : Activity() {
                 main.post {
                     try { d.dismiss() } catch (_: Exception) {}
                     if (isFinishing || loadGen.get() != gen) return@post
-                    dialog().setTitle(archive.name).setMessage(e.message)
-                        .setPositiveButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, archive); finish() }
-                        .setNegativeButton(t("Close", "إغلاق")) { _, _ -> finish() }.show()
+                    SahlUi.sahlDialog(
+                        a = this,
+                        title = archive.name,
+                        message = e.message,
+                        positiveText = t("Open with…", "فتح بواسطة…"),
+                        onPositive = { Fs.open(this, archive); finish() },
+                        negativeText = t("Close", "إغلاق"),
+                        onNegative = { finish() }
+                    )
                 }
             } catch (_: Exception) {
                 main.post {
                     try { d.dismiss() } catch (_: Exception) {}
                     if (isFinishing || loadGen.get() != gen) return@post
-                    dialog().setTitle(archive.name)
-                        .setMessage(t("Could not read this archive. It may be damaged or use an unsupported format.", "تعذّرت قراءة هذا الأرشيف. قد يكون تالفًا أو بصيغة غير مدعومة."))
-                        .setPositiveButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, archive); finish() }
-                        .setNegativeButton(t("Close", "إغلاق")) { _, _ -> finish() }.show()
+                    SahlUi.sahlDialog(
+                        a = this,
+                        title = archive.name,
+                        message = t("Could not read this archive. It may be damaged or use an unsupported format.", "تعذّرت قراءة هذا الأرشيف. قد يكون تالفًا أو بصيغة غير مدعومة."),
+                        positiveText = t("Open with…", "فتح بواسطة…"),
+                        onPositive = { Fs.open(this, archive); finish() },
+                        negativeText = t("Close", "إغلاق"),
+                        onNegative = { finish() }
+                    )
                 }
             }
         }
@@ -126,7 +142,7 @@ class ArchiveActivity : Activity() {
     private fun showFolder(p: String) {
         prefix = p
         val cleanPrefix = p.trim('/')
-        pathTv.text = if (cleanPrefix.isEmpty()) archive.name else archive.name + "  ›  " + cleanPrefix.replace("/", "  ›  ")
+        pathTv.text = if (cleanPrefix.isEmpty()) archive.name else archive.name + " / " + cleanPrefix.replace("/", " / ")
 
         val dirs = LinkedHashMap<String, Node>()
         val files = ArrayList<Node>()
@@ -189,9 +205,12 @@ class ArchiveActivity : Activity() {
         }
         if (matching.isEmpty()) return
         val dest = Fs.freeName(archive.parentFile ?: Fs.root, archive.nameWithoutExtension)
-        dialog().setTitle(n.name)
-            .setMessage(t("Extract ${matching.size} file(s) to ${dest.name}?", "فك ${matching.size} ملف إلى ${dest.name}؟"))
-            .setPositiveButton(t("Extract", "فك")) { _, _ ->
+        SahlUi.sahlDialog(
+            a = this,
+            title = n.name,
+            message = t("Extract ${matching.size} file(s) to ${dest.name}?", "فك ${matching.size} ملف إلى ${dest.name}؟"),
+            positiveText = t("Extract", "فك"),
+            onPositive = {
                 TransferService.enqueueExtract(
                     this, archive, dest,
                     only = matching.map { it.name }.toSet(),
@@ -199,8 +218,9 @@ class ArchiveActivity : Activity() {
                     totalBytes = matching.sumOf { it.size.coerceAtLeast(0L) }
                 )
                 toast(t("Extracting in background…", "جارٍ الفك في الخلفية…"))
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
+            },
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 
     private fun extractAll() {
@@ -231,16 +251,31 @@ class ArchiveActivity : Activity() {
             val row = (convert as? LinearLayout) ?: LinearLayout(this@ArchiveActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(16), dp(10))
-                addView(label("", 22f).apply { tag = "ic"; gravity = Gravity.CENTER; background = round(C.CARD, 12) }, LinearLayout.LayoutParams(dp(44), dp(44)))
+                val frame = android.widget.FrameLayout(this@ArchiveActivity).apply {
+                    background = round(C.CARD, 12, C.LINE)
+                    addView(android.widget.ImageView(this@ArchiveActivity).apply {
+                        tag = "ic"; scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+                    }, android.widget.FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+                }
+                addView(frame, LinearLayout.LayoutParams(dp(44), dp(44)))
                 addView(LinearLayout(this@ArchiveActivity).apply {
-                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
-                    addView(label("", 15f).apply { tag = "name"; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
+                    orientation = LinearLayout.VERTICAL; setPaddingRelative(dp(14), 0, 0, 0)
+                    addView(LinearLayout(this@ArchiveActivity).apply {
+                        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                        addView(SahlUi.iconView(this@ArchiveActivity, R.drawable.ic_sahl_vault, 14, C.GOLD).apply {
+                            tag = "lock"; gone(true)
+                        }, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(6) })
+                        addView(label("", 15f).apply { tag = "name"; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }, lp(0, WRAP_CONTENT, 1f))
+                    })
                     addView(label("", 12f, C.SUB).apply { tag = "sub" })
                 }, lp(0, WRAP_CONTENT, 1f))
             }
             val n = nodes[p]
-            row.findViewWithTag<TextView>("ic").text = if (n.isDir) "📁" else Fs.icon(File(n.name))
-            row.findViewWithTag<TextView>("name").text = (if (n.encrypted && !n.isDir) "🔒 " else "") + n.name
+            val iv = row.findViewWithTag<android.widget.ImageView>("ic")
+            iv.setImageResource(if (n.isDir) R.drawable.ic_sahl_folder else Fs.iconRes(File(n.name)))
+            iv.setColorFilter(if (n.isDir) C.GREEN else C.TEXT)
+            row.findViewWithTag<View>("lock").gone(!(n.encrypted && !n.isDir))
+            row.findViewWithTag<TextView>("name").text = n.name
             row.findViewWithTag<TextView>("sub").text = if (n.isDir) t("Folder · hold to extract", "مجلد · اضغط مطولًا للفك")
                                                          else "${n.size.human()} · " + t("hold to extract", "اضغط مطولًا للفك")
             return row

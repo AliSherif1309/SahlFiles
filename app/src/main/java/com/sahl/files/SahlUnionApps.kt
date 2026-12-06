@@ -96,11 +96,12 @@ object SahlUnionApps {
                         cornerRadius = px(12).toFloat()
                         setStroke(px(1), 0xFFD4AF37.toInt())
                     }
-                    addView(TextView(c).apply {
-                        text = "⬇"
-                        textSize = 17f
-                        setTextColor(0xFFF5C84C.toInt())
-                        gravity = Gravity.CENTER
+                    addView(ImageView(c).apply {
+                        setImageResource(R.drawable.ic_sahl_download)
+                        setColorFilter(0xFFE2C25B.toInt())
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        val p = px(10)
+                        setPadding(p, p, p, p)
                     }, FrameLayout.LayoutParams(-1, -1))
                 }
                 item.addView(badge, LinearLayout.LayoutParams(px(44), px(44)))
@@ -114,6 +115,7 @@ object SahlUnionApps {
             item.addView(TextView(c).apply {
                 text = label
                 textSize = 11f
+                SahlUi.applyFont(this, false)
                 setTextColor(if (info != null) textColor else Color.argb(190, Color.red(textColor), Color.green(textColor), Color.blue(textColor)))
                 maxLines = 1
                 gravity = Gravity.CENTER

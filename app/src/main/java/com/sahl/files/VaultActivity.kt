@@ -87,6 +87,11 @@ class VaultActivity : Activity() {
         }
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
+    }
+
     override fun onDestroy() {
         super.onDestroy()
         if (!isChangingConfigurations && !openingOther) Vault.master = null
@@ -95,12 +100,17 @@ class VaultActivity : Activity() {
 
     // ---------------------------------------------------------------- setup & unlock
 
-    private fun page(icon: String, title: String, text: String, vararg buttons: View) {
+    private fun page(iconRes: Int, title: String, text: String, vararg buttons: View) {
+        val iconBadge = android.widget.FrameLayout(this).apply {
+            background = round(C.CARD, 24, C.LINE)
+            addView(SahlUi.iconView(this@VaultActivity, iconRes, 44, C.GOLD),
+                android.widget.FrameLayout.LayoutParams(dp(44), dp(44), Gravity.CENTER))
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setPadding(dp(28), dp(28), dp(28), dp(28))
-            addView(label(icon, 60f).apply { gravity = Gravity.CENTER }, lp())
-            addView(label(title, 24f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp().margins(this@VaultActivity, tp = 10))
+            addView(iconBadge, LinearLayout.LayoutParams(dp(84), dp(84)))
+            addView(label(title, 24f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp().margins(this@VaultActivity, tp = 16))
             addView(label(text, 14f, C.SUB).apply { gravity = Gravity.CENTER }, lp().margins(this@VaultActivity, tp = 8, b = 20))
             buttons.forEach { addView(it, lp(WRAP_CONTENT).margins(this@VaultActivity, b = 10)) }
         }
@@ -113,7 +123,7 @@ class VaultActivity : Activity() {
         root.applySafeInsets()
     }
 
-    private fun setupScreen() = page("🔒", t("Your private Vault", "خزنتك الخاصة"),
+    private fun setupScreen() = page(R.drawable.ic_sahl_vault, t("Your private Vault", "خزنتك الخاصة"),
         t("Files you put here are encrypted on this phone and hidden from the gallery and other apps.\n\nChoose a PIN (at least 4 digits). If you forget it and fingerprint stops working, the files cannot be recovered — nobody can open them, not even us.",
           "الملفات التي تضعها هنا تُشفَّر على هذا الهاتف وتُخفى عن المعرض والتطبيقات الأخرى.\n\nاختر رمزًا سريًا (4 أرقام على الأقل). إذا نسيته وتعطّلت البصمة فلا يمكن استرجاع الملفات — لا أحد يستطيع فتحها، حتى نحن."),
         button(t("Create PIN", "إنشاء الرمز")) {
@@ -139,11 +149,16 @@ class VaultActivity : Activity() {
 
     private fun offerBio() {
         if (!canBio()) { opened(); return }
-        dialog().setTitle(t("Unlock with fingerprint?", "الفتح بالبصمة؟"))
-            .setMessage(t("You can still use the PIN any time.", "يمكنك دائمًا استخدام الرمز أيضًا."))
-            .setPositiveButton(t("Yes", "نعم")) { _, _ -> turnOnBio { opened() } }
-            .setNegativeButton(t("Not now", "ليس الآن")) { _, _ -> opened() }
-            .setCancelable(false).show()
+        SahlUi.sahlDialog(
+            a = this,
+            title = t("Unlock with fingerprint?", "الفتح بالبصمة؟"),
+            message = t("You can still use the PIN any time.", "يمكنك دائمًا استخدام الرمز أيضًا."),
+            positiveText = t("Yes", "نعم"),
+            onPositive = { turnOnBio { opened() } },
+            negativeText = t("Not now", "ليس الآن"),
+            onNegative = { opened() },
+            cancelable = false
+        )
     }
 
     private fun prompt(onOk: () -> Unit) {
@@ -161,7 +176,7 @@ class VaultActivity : Activity() {
     private fun turnOnBio(then: () -> Unit) {
         if (!Vault.prepareBioKey()) { toast(t("Set a screen lock first", "فعّل قفل الشاشة أولًا")); then(); return }
         prompt {
-            toast(if (Vault.enableBio(this)) t("Fingerprint unlock is on ✓", "تم تفعيل الفتح بالبصمة ✓") else t("Could not turn on fingerprint", "تعذّر تفعيل البصمة"))
+            toast(if (Vault.enableBio(this)) t("Fingerprint unlock is on", "تم تفعيل الفتح بالبصمة") else t("Could not turn on fingerprint", "تعذّر تفعيل البصمة"))
             then()
         }
     }
@@ -171,7 +186,7 @@ class VaultActivity : Activity() {
         val buttons = ArrayList<View>()
         if (bio) buttons.add(button(t("Unlock with fingerprint", "الفتح بالبصمة")) { bioUnlock() })
         buttons.add(button(t("Use PIN", "استخدام الرمز"), primary = !bio) { pinUnlock() })
-        page("🔒", t("Vault is locked", "الخزنة مقفلة"), t("${pendingAdd.size.takeIf { it > 0 }?.let { "$it files are waiting to be added.\n" } ?: ""}Unlock to continue.",
+        page(R.drawable.ic_sahl_vault, t("Vault is locked", "الخزنة مقفلة"), t("${pendingAdd.size.takeIf { it > 0 }?.let { "$it files are waiting to be added.\n" } ?: ""}Unlock to continue.",
             "${pendingAdd.size.takeIf { it > 0 }?.let { "$it ملف بانتظار الإضافة.\n" } ?: ""}افتح للمتابعة."), *buttons.toTypedArray())
         if (bio) bioUnlock()
     }
@@ -216,7 +231,9 @@ class VaultActivity : Activity() {
 
     private fun opened() {
         val root = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
-        root.addView(topBar(t("Vault", "الخزنة"), true, "⚙" to { settings() }, "🔒" to { lockAsync(); finish() }))
+        root.addView(topBar(t("Vault", "الخزنة"), true,
+            R.drawable.ic_sahl_settings to { settings() },
+            R.drawable.ic_sahl_vault to { lockAsync(); finish() }))
         info = label("", 13f, C.SUB).apply { setPadding(dp(18), 0, dp(18), dp(6)) }
         root.addView(info)
         listView = ListView(this).apply {
@@ -224,7 +241,18 @@ class VaultActivity : Activity() {
             setOnItemClickListener { _, _, p, _ -> itemMenu(entries[p]) }
         }
         root.addView(listView, lp(h = 0, weight = 1f))
-        root.addView(button(t("＋  Add files", "＋  إضافة ملفات")) { pick() }, lp().margins(this, 16, 6, 16, 14))
+        val addBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            background = ripple(round(C.GREEN, 24))
+            setPadding(dp(18), dp(12), dp(18), dp(12))
+            isClickable = true
+            addView(SahlUi.iconView(this@VaultActivity, R.drawable.ic_sahl_add, 18, Color.WHITE),
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) })
+            addView(label(t("Add files", "إضافة ملفات"), 15f, Color.WHITE, true))
+            setOnClickListener { pick() }
+        }
+        root.addView(addBtn, lp().margins(this, 16, 6, 16, 14))
         setContentView(root)
         root.applySafeInsets(includeIme = true)
         reload()
@@ -236,7 +264,7 @@ class VaultActivity : Activity() {
             val e = Vault.entries(this)
             main.post {
                 entries = e; adapter.notifyDataSetChanged()
-                info.text = if (e.isEmpty()) t("Empty. Add files here, or select files in Sahl Files and tap 🔒 Vault.", "فارغة. أضف ملفات هنا، أو حدّد ملفات في سهل للملفات واضغط 🔒 الخزنة.")
+                info.text = if (e.isEmpty()) t("Empty. Add files here, or select files in Sahl Files and tap Vault.", "فارغة. أضف ملفات هنا، أو حدّد ملفات في سهل للملفات واضغط الخزنة.")
                             else t("${e.size} files · ${e.sumOf { it.size }.human()} · encrypted", "${e.size} ملف · ${e.sumOf { it.size }.human()} · مشفّرة")
             }
         }.start()
@@ -258,7 +286,7 @@ class VaultActivity : Activity() {
             if (removed.isNotEmpty()) Fs.notifyMediaChanged(this, removed)
             main.post {
                 d.dismiss(); reload()
-                toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Moved into the Vault ✓", "تم النقل إلى الخزنة ✓"))
+                toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Moved into the Vault", "تم النقل إلى الخزنة"))
             }
         }.start()
     }
@@ -296,7 +324,7 @@ class VaultActivity : Activity() {
                 } catch (_: Exception) { false }
                 main.post {
                     d.dismiss()
-                    toast(if (ok) t("Backup exported ✓", "تم تصدير النسخة الاحتياطية ✓") else t("Export failed", "فشل التصدير"))
+                    toast(if (ok) t("Backup exported", "تم تصدير النسخة الاحتياطية") else t("Export failed", "فشل التصدير"))
                 }
             }.start()
             return
@@ -311,7 +339,7 @@ class VaultActivity : Activity() {
                 main.post {
                     d.dismiss()
                     if (ok) {
-                        toast(t("Restored ✓ Unlock with the backup PIN", "تمت الاستعادة ✓ افتح برمز النسخة الاحتياطية"))
+                        toast(t("Restored. Unlock with the backup PIN", "تمت الاستعادة. افتح برمز النسخة الاحتياطية"))
                         lockedScreen()
                     } else {
                         toast(t("Invalid or damaged backup file", "ملف نسخة احتياطية غير صالح أو تالف"))
@@ -340,9 +368,13 @@ class VaultActivity : Activity() {
             main.post {
                 d.dismiss(); reload()
                 if (added.isEmpty()) return@post
-                dialog().setTitle(t("Added ${added.size} files ✓", "تمت إضافة ${added.size} ملف ✓"))
-                    .setMessage(t("Delete the originals so they are only in the Vault?", "حذف الملفات الأصلية لتبقى في الخزنة فقط؟"))
-                    .setPositiveButton(t("Delete originals", "حذف الأصل")) { _, _ ->
+                SahlUi.sahlDialog(
+                    a = this,
+                    title = t("Added ${added.size} files", "تمت إضافة ${added.size} ملف"),
+                    message = t("Delete the originals so they are only in the Vault?", "حذف الملفات الأصلية لتبقى في الخزنة فقط؟"),
+                    positiveText = t("Delete originals", "حذف الأصل"),
+                    positiveDestructive = true,
+                    onPositive = {
                         val cr = contentResolver
                         bg.execute {
                             var bad = 0
@@ -351,19 +383,24 @@ class VaultActivity : Activity() {
                                 if (!isFinishing) toast(t("$bad originals could not be deleted — remove them yourself", "تعذّر حذف $bad ملف أصلي — احذفها بنفسك"))
                             }
                         }
-                    }
-                    .setNegativeButton(t("Keep them", "إبقاؤها"), null).show()
+                    },
+                    negativeText = t("Keep them", "إبقاؤها")
+                )
             }
         }.start()
     }
 
     private fun itemMenu(e: Vault.Entry) {
-        dialog().setTitle(e.name).setItems(arrayOf(t("Open", "فتح"), t("Restore to phone", "استعادة إلى الهاتف"), t("Delete forever", "حذف نهائي"))) { _, w ->
-            when (w) {
-                0 -> decryptTo(e, File(Vault.openDir(this), e.id).apply { mkdirs() }.let { File(it, Fs.cleanName(e.name)) }) { f ->
-                    openingOther = true; Fs.open(this, f)
-                }
-                1 -> {
+        SahlUi.sahlActionSheet(
+            a = this,
+            title = e.name,
+            actions = listOf(
+                SahlUi.SheetAction(t("Open", "فتح"), R.drawable.ic_sahl_open_in, tint = C.GREEN) {
+                    decryptTo(e, File(Vault.openDir(this), e.id).apply { mkdirs() }.let { File(it, Fs.cleanName(e.name)) }) { f ->
+                        openingOther = true; Fs.open(this, f)
+                    }
+                },
+                SahlUi.SheetAction(t("Restore to phone", "استعادة إلى الهاتف"), R.drawable.ic_sahl_download, tint = C.TEXT) {
                     val dest = File(e.from).takeIf { e.from.isNotEmpty() && it.isDirectory && it.canWrite() } ?: Fs.received.apply { mkdirs() }
                     decryptTo(e, Fs.freeName(dest, Fs.cleanName(e.name))) { f ->
                         val appCtx = applicationContext
@@ -378,16 +415,19 @@ class VaultActivity : Activity() {
                             }
                         }
                     }
-                }
-                2 -> confirm(t("Delete forever?", "حذف نهائي؟"), e.name, t("Delete", "حذف")) {
-                    val appCtx = applicationContext
-                    bg.execute {
-                        Vault.remove(appCtx, e)
-                        main.post { if (!isFinishing) reload() }
+                },
+                SahlUi.SheetAction(t("Delete forever", "حذف نهائي"), R.drawable.ic_sahl_bin, tint = C.RED) {
+                    confirm(t("Delete forever?", "حذف نهائي؟"), e.name, t("Delete", "حذف"), destructive = true) {
+                        val appCtx = applicationContext
+                        bg.execute {
+                            Vault.remove(appCtx, e)
+                            main.post { if (!isFinishing) reload() }
+                        }
                     }
                 }
-            }
-        }.show()
+            ),
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 
     private fun decryptTo(e: Vault.Entry, target: File, done: (File) -> Unit) {
@@ -409,41 +449,47 @@ class VaultActivity : Activity() {
             300_000L -> t("5 min", "5 دقائق")
             else -> t("Immediate", "فوري")
         }
-        val opts = arrayOf(
-            t("Change PIN", "تغيير الرمز"),
-            if (bioOn) t("Turn off fingerprint unlock", "إيقاف الفتح بالبصمة") else t("Turn on fingerprint unlock", "تفعيل الفتح بالبصمة"),
-            t("Auto-lock: $timeoutLabel", "القفل التلقائي: $timeoutLabel"),
-            t("Export encrypted backup", "تصدير نسخة احتياطية مشفّرة"),
-            t("Restore from backup", "استعادة من نسخة احتياطية")
-        )
-        dialog().setItems(opts) { _, w ->
-            when (w) {
-                0 -> ask(t("New PIN", "الرمز الجديد"), password = true, numeric = true) { p1 ->
-                    if (p1.length < 4) { toast(t("Use at least 4 digits", "استخدم 4 أرقام على الأقل")); return@ask }
-                    ask(t("Repeat the PIN", "أعد كتابة الرمز"), password = true, numeric = true) { p2 ->
-                        if (p1 != p2) toast(t("The PINs don't match", "الرمزان غير متطابقين"))
-                        else Thread { Vault.changePin(this, p1); main.post { toast(t("PIN changed ✓", "تم تغيير الرمز ✓")) } }.start()
+        SahlUi.sahlActionSheet(
+            a = this,
+            title = t("Vault settings", "إعدادات الخزنة"),
+            actions = listOf(
+                SahlUi.SheetAction(t("Change PIN", "تغيير الرمز"), R.drawable.ic_sahl_edit) {
+                    ask(t("New PIN", "الرمز الجديد"), password = true, numeric = true) { p1 ->
+                        if (p1.length < 4) { toast(t("Use at least 4 digits", "استخدم 4 أرقام على الأقل")); return@ask }
+                        ask(t("Repeat the PIN", "أعد كتابة الرمز"), password = true, numeric = true) { p2 ->
+                            if (p1 != p2) toast(t("The PINs don't match", "الرمزان غير متطابقين"))
+                            else Thread { Vault.changePin(this, p1); main.post { toast(t("PIN changed", "تم تغيير الرمز")) } }.start()
+                        }
                     }
-                }
-                1 -> if (bioOn) { Vault.disableBio(this); toast(t("Fingerprint unlock is off", "تم إيقاف الفتح بالبصمة")) }
-                     else if (canBio()) turnOnBio {} else toast(t("Set a screen lock and fingerprint first", "فعّل قفل الشاشة والبصمة أولًا"))
-                2 -> {
+                },
+                SahlUi.SheetAction(
+                    if (bioOn) t("Turn off fingerprint unlock", "إيقاف الفتح بالبصمة") else t("Turn on fingerprint unlock", "تفعيل الفتح بالبصمة"),
+                    R.drawable.ic_sahl_vault,
+                    tint = if (bioOn) C.GOLD else C.TEXT
+                ) {
+                    if (bioOn) { Vault.disableBio(this); toast(t("Fingerprint unlock is off", "تم إيقاف الفتح بالبصمة")) }
+                    else if (canBio()) turnOnBio {} else toast(t("Set a screen lock and fingerprint first", "فعّل قفل الشاشة والبصمة أولًا"))
+                },
+                SahlUi.SheetAction(t("Auto-lock: $timeoutLabel", "القفل التلقائي: $timeoutLabel"), R.drawable.ic_sahl_schedule) {
                     val labels = arrayOf(t("Immediate on background", "فوري عند الخروج"), t("1 minute", "دقيقة واحدة"), t("5 minutes", "5 دقائق"))
                     val values = longArrayOf(0L, 60_000L, 300_000L)
                     val curIdx = values.indexOfFirst { it == curTimeout }.coerceAtLeast(0)
-                    dialog().setTitle(t("Auto-lock timeout", "مهلة القفل التلقائي"))
-                        .setSingleChoiceItems(labels, curIdx) { dd, which ->
-                            Vault.setAutoLockMs(this, values[which])
-                            dd.dismiss()
-                            toast(t("Updated ✓", "تم التحديث ✓"))
-                        }.show()
+                    SahlUi.sahlChoiceSheet(this, t("Auto-lock timeout", "مهلة القفل التلقائي"), labels, curIdx) { which ->
+                        Vault.setAutoLockMs(this, values[which])
+                        toast(t("Updated", "تم التحديث"))
+                    }
+                },
+                SahlUi.SheetAction(t("Export encrypted backup", "تصدير نسخة احتياطية مشفّرة"), R.drawable.ic_sahl_upload) {
+                    pickExportBackup()
+                },
+                SahlUi.SheetAction(t("Restore from backup", "استعادة من نسخة احتياطية"), R.drawable.ic_sahl_import) {
+                    confirm(t("Restore backup?", "استعادة نسخة احتياطية؟"),
+                        t("This replaces the current Vault contents with the backup.", "سيستبدل هذا محتويات الخزنة الحالية بالنسخة الاحتياطية."),
+                        t("Choose file", "اختيار ملف")) { pickRestoreBackup() }
                 }
-                3 -> pickExportBackup()
-                4 -> confirm(t("Restore backup?", "استعادة نسخة احتياطية؟"),
-                    t("This replaces the current Vault contents with the backup.", "سيستبدل هذا محتويات الخزنة الحالية بالنسخة الاحتياطية."),
-                    t("Choose file", "اختيار ملف")) { pickRestoreBackup() }
-            }
-        }.show()
+            ),
+            negativeText = t("Close", "إغلاق")
+        )
     }
 
     private inner class Adapter : BaseAdapter() {
@@ -455,15 +501,23 @@ class VaultActivity : Activity() {
             val row = (convert as? LinearLayout) ?: LinearLayout(this@VaultActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(10), dp(16), dp(10))
-                addView(label("", 24f).apply { tag = "ic"; gravity = Gravity.CENTER; background = round(C.CARD, 12) }, LinearLayout.LayoutParams(dp(46), dp(46)))
+                val frame = android.widget.FrameLayout(this@VaultActivity).apply {
+                    background = round(C.CARD, 12, C.LINE)
+                    addView(android.widget.ImageView(this@VaultActivity).apply {
+                        tag = "ic"; scaleType = android.widget.ImageView.ScaleType.CENTER_INSIDE
+                    }, android.widget.FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+                }
+                addView(frame, LinearLayout.LayoutParams(dp(46), dp(46)))
                 addView(LinearLayout(this@VaultActivity).apply {
-                    orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
+                    orientation = LinearLayout.VERTICAL; setPaddingRelative(dp(14), 0, 0, 0)
                     addView(label("", 15f).apply { tag = "name"; maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE })
                     addView(label("", 12f, C.SUB).apply { tag = "sub" })
                 }, lp(0, WRAP_CONTENT, 1f))
             }
             val e = entries[p]
-            row.findViewWithTag<TextView>("ic").text = Fs.icon(File(e.name))
+            val iv = row.findViewWithTag<android.widget.ImageView>("ic")
+            iv.setImageResource(Fs.iconRes(File(e.name)))
+            iv.setColorFilter(C.GREEN)
             row.findViewWithTag<TextView>("name").text = e.name
             row.findViewWithTag<TextView>("sub").text = e.size.human() + " · " + df.format(Date(e.added))
             return row

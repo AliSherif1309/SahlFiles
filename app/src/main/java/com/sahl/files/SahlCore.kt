@@ -54,31 +54,37 @@ object SahlCore {
         }
 }
 
-/** Plain crash-report screen (no app UI code, so it cannot crash itself). */
+/** Crash-report screen styled with SahlUi (safely guarded so it cannot crash itself). */
 class SahlCrashActivity : Activity() {
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
-        val log = intent.getStringExtra("log") ?: "No report"
+        try { C.init(this) } catch (_: Exception) {}
+        val log = intent.getStringExtra("log") ?: t("No report", "لا يوجد تقرير")
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            setPadding(40, 24, 40, 40)
-            setOnApplyWindowInsetsListener { v, insets ->
-                val ins = insets.getInsets(android.view.WindowInsets.Type.systemBars() or android.view.WindowInsets.Type.displayCutout())
-                v.setPadding(40 + ins.left, 24 + ins.top, 40 + ins.right, 40 + ins.bottom)
-                insets
-            }
-            requestApplyInsets()
+            setBackgroundColor(C.BG)
+            setPadding(dp(20), dp(18), dp(20), dp(20))
         }
-        box.addView(TextView(this).apply { text = "Sahl crash report"; textSize = 22f })
-        box.addView(Button(this).apply {
-            text = "Copy report"
-            setOnClickListener {
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", log))
-                Toast.makeText(this@SahlCrashActivity, "Copied", Toast.LENGTH_SHORT).show()
-            }
+        box.addView(label(t("Sahl crash report", "تقرير أعطال سهل"), 22f, C.TEXT, true).apply {
+            setPadding(0, 0, 0, dp(12))
         })
-        box.addView(ScrollView(this).apply { addView(TextView(this@SahlCrashActivity).apply { text = log; textSize = 11f; setTextIsSelectable(true) }) },
-            LinearLayout.LayoutParams(-1, 0, 1f))
+        box.addView(button(t("Copy report", "نسخ التقرير")) {
+            getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("crash", log))
+            Toast.makeText(this@SahlCrashActivity, t("Copied", "تم النسخ"), Toast.LENGTH_SHORT).show()
+        }, lp(android.view.ViewGroup.LayoutParams.WRAP_CONTENT).margins(this, b = 14))
+        val logCard = ScrollView(this).apply {
+            background = round(C.CARD, 16, C.LINE)
+            setPadding(dp(14), dp(12), dp(14), dp(12))
+            addView(TextView(this@SahlCrashActivity).apply {
+                text = log
+                textSize = 11f
+                setTextColor(C.TEXT)
+                typeface = android.graphics.Typeface.MONOSPACE
+                setTextIsSelectable(true)
+            })
+        }
+        box.addView(logCard, LinearLayout.LayoutParams(-1, 0, 1f))
         setContentView(box)
+        box.applySafeInsets()
     }
 }

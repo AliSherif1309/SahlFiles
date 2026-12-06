@@ -125,12 +125,16 @@ object UpdatePrompt {
     }
 
     private fun offer(a: android.app.Activity, r: Updater.Release) {
-        a.dialog().setTitle(Updater.availableText(a, r))
-            .setMessage(r.notes.ifBlank { t("A new version of Sahl Files is ready.", "إصدار جديد من سهل للملفات جاهز.") })
-            .setPositiveButton(Updater.updateNowText(a)) { _, _ ->
+        SahlUi.sahlDialog(
+            a = a,
+            title = Updater.availableText(a, r),
+            message = r.notes.ifBlank { t("A new version of Sahl Files is ready.", "إصدار جديد من سهل للملفات جاهز.") },
+            positiveText = Updater.updateNowText(a),
+            onPositive = {
                 Updater.downloadAndInstall(a, r)
                 android.widget.Toast.makeText(a, Updater.downloadingText(a), android.widget.Toast.LENGTH_LONG).show()
-            }
-            .setNegativeButton(t("Later", "لاحقًا"), null).show()
+            },
+            negativeText = t("Later", "لاحقًا")
+        )
     }
 }

@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="sahl_emerald">#1E8A70</color>
+    <color name="sahl_emerald_light">#2BA88A</color>
+    <color name="sahl_gold">#E2C25B</color>
+    <color name="sahl_gold_light">#F0D57C</color>
+    <color name="sahl_red">#E05A4F</color>
+    <color name="sahl_bg">#0F1715</color>
+    <color name="sahl_card">#162320</color>
+    <color name="sahl_card_elevated">#1C2C28</color>
+    <color name="sahl_text">#EDEBE3</color>
+    <color name="sahl_sub">#96A59E</color>
+    <color name="sahl_sel">#1E3A32</color>
+    <color name="sahl_line">#243631</color>
+</resources>

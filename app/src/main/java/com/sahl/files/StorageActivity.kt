@@ -20,7 +20,7 @@ class StorageActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     @Volatile private var stop = false
 
-    private class Cat(val id: String, val icon: String, val en: String, val ar: String, val color: Int) {
+    private class Cat(val id: String, val iconRes: Int, val en: String, val ar: String, val color: Int) {
         var size = 0L; var count = 0
         // the 300 biggest files, kept while scanning (smallest on top, so it is cheap to replace)
         val top = java.util.PriorityQueue<Pair<Long, File>>(301, compareBy<Pair<Long, File>> { it.first })
@@ -29,14 +29,14 @@ class StorageActivity : Activity() {
     }
 
     private val cats = listOf(
-        Cat("img", "🖼", "Photos", "الصور", 0xFF2E9E6E.toInt()),
-        Cat("vid", "🎬", "Videos", "الفيديو", 0xFFC9A227.toInt()),
-        Cat("wa", "💬", "WhatsApp", "واتساب", 0xFF25A35A.toInt()),
-        Cat("aud", "🎵", "Audio", "الصوتيات", 0xFF5B7DB1.toInt()),
-        Cat("doc", "📄", "Documents", "المستندات", 0xFF8E6BBF.toInt()),
-        Cat("apk", "📦", "Installers (APK)", "ملفات التثبيت", 0xFFD9822B.toInt()),
-        Cat("zip", "🗜", "Archives", "الملفات المضغوطة", 0xFF9C7A54.toInt()),
-        Cat("oth", "📁", "Other files", "ملفات أخرى", 0xFF7F8C8D.toInt()))
+        Cat("img", R.drawable.ic_sahl_image, "Photos", "الصور", 0xFF1E8A70.toInt()),
+        Cat("vid", R.drawable.ic_sahl_video, "Videos", "الفيديو", 0xFFD4AF37.toInt()),
+        Cat("wa", R.drawable.ic_sahl_chat, "WhatsApp", "واتساب", 0xFF25A35A.toInt()),
+        Cat("aud", R.drawable.ic_sahl_audio, "Audio", "الصوتيات", 0xFF5B7DB1.toInt()),
+        Cat("doc", R.drawable.ic_sahl_doc, "Documents", "المستندات", 0xFF8E6BBF.toInt()),
+        Cat("apk", R.drawable.ic_sahl_apk, "Installers (APK)", "ملفات التثبيت", 0xFFD9822B.toInt()),
+        Cat("zip", R.drawable.ic_sahl_zip, "Archives", "الملفات المضغوطة", 0xFF9C7A54.toInt()),
+        Cat("oth", R.drawable.ic_sahl_folder, "Other files", "ملفات أخرى", 0xFF7F8C8D.toInt()))
 
     private lateinit var col: LinearLayout
     private lateinit var status: TextView
@@ -55,6 +55,11 @@ class StorageActivity : Activity() {
         setContentView(root)
         root.applySafeInsets()
         scan()
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
     }
 
     override fun onDestroy() { stop = true; super.onDestroy() }
@@ -122,28 +127,33 @@ class StorageActivity : Activity() {
         col.addView(card, lp().margins(this, b = 14))
 
         // by type
-        col.addView(label(t("By type", "حسب النوع"), 16f, C.TEXT, true).apply { setPadding(dp(4), dp(4), 0, dp(6)) })
+        col.addView(label(t("By type", "حسب النوع"), 16f, C.TEXT, true).apply { setPaddingRelative(dp(4), dp(4), 0, dp(6)) })
         for (c in cats.filter { it.size > 0 }.sortedByDescending { it.size })
-            col.addView(row(c.icon, if (isAr) c.ar else c.en, t("${c.count} files", "${c.count} ملف"), c.size, used, c.color) {
+            col.addView(row(c.iconRes, if (isAr) c.ar else c.en, t("${c.count} files", "${c.count} ملف"), c.size, used, c.color) {
                 MainActivity.virtual = (if (isAr) c.ar else c.en) + t(" · biggest 300", " · أكبر 300") to c.biggest()
                 startActivity(Intent(this, MainActivity::class.java).putExtra("virtual", true).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             }, lp().margins(this, b = 8))
-        col.addView(row("⚙", t("System & apps", "النظام والتطبيقات"), t("Android, apps and their data", "أندرويد والتطبيقات وبياناتها"), system, used, 0xFF3D4A45.toInt(), null), lp().margins(this, b = 14))
+        col.addView(row(R.drawable.ic_sahl_settings, t("System & apps", "النظام والتطبيقات"), t("Android, apps and their data", "أندرويد والتطبيقات وبياناتها"), system, used, 0xFF3D4A45.toInt(), null), lp().margins(this, b = 14))
 
         // biggest folders
-        col.addView(label(t("Biggest folders", "أكبر المجلدات"), 16f, C.TEXT, true).apply { setPadding(dp(4), dp(4), 0, dp(6)) })
+        col.addView(label(t("Biggest folders", "أكبر المجلدات"), 16f, C.TEXT, true).apply { setPaddingRelative(dp(4), dp(4), 0, dp(6)) })
         for ((dir, size) in bigFolders)
-            col.addView(row("📁", dir.name, dir.absolutePath.removePrefix(Fs.root.absolutePath), size, used, C.GREEN) {
+            col.addView(row(R.drawable.ic_sahl_folder, dir.name, dir.absolutePath.removePrefix(Fs.root.absolutePath), size, used, C.GREEN) {
                 startActivity(Intent(this, MainActivity::class.java).putExtra("path", dir.absolutePath).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
             }, lp().margins(this, b = 8))
     }
 
-    private fun row(icon: String, name: String, sub: String, size: Long, of: Long, color: Int, tap: (() -> Unit)?) = LinearLayout(this).apply {
+    private fun row(iconRes: Int, name: String, sub: String, size: Long, of: Long, color: Int, tap: (() -> Unit)?) = LinearLayout(this).apply {
         orientation = LinearLayout.VERTICAL
-        background = ripple(round(C.CARD, 16)); setPadding(dp(14), dp(12), dp(14), dp(12))
+        background = ripple(round(C.CARD, 16, C.LINE)); setPadding(dp(14), dp(12), dp(14), dp(12))
         addView(LinearLayout(this@StorageActivity).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(label(icon, 22f), lp(WRAP_CONTENT).margins(this@StorageActivity, r = 12))
+            val iconBox = android.widget.FrameLayout(this@StorageActivity).apply {
+                background = round(C.BG, 12)
+                addView(SahlUi.iconView(this@StorageActivity, iconRes, 22, color),
+                    android.widget.FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            }
+            addView(iconBox, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
             addView(LinearLayout(this@StorageActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(label(name, 15f, C.TEXT, true)); addView(label(sub, 12f, C.SUB).apply { maxLines = 1 })

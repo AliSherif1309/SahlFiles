@@ -106,8 +106,11 @@ class TransferService : Service() {
         fun formatEta(sec: Long): String {
             if (sec < 0) return "…"
             val m = sec / 60; val s = sec % 60
-            return if (m > 0) "${m}m ${s}s" else "${s}s"
+            return if (m > 0) t("${m}m ${s}s", "${m} د ${s} ث") else t("${s}s", "${s} ث")
         }
+
+        fun formatSpeedEta(speedBps: Long, etaSec: Long): String =
+            t("${speedBps.human()}/s · ETA ${formatEta(etaSec)}", "${speedBps.human()}/ث · المتبقي ${formatEta(etaSec)}")
     }
 
     private val main = Handler(Looper.getMainLooper())
@@ -274,8 +277,8 @@ class TransferService : Service() {
                 msg = when {
                     cancelled -> t("Transfer cancelled", "تم إلغاء النقل")
                     !ok -> t("Some items could not be transferred", "تعذّر نقل بعض العناصر")
-                    job.kind == Kind.MOVE -> t("Moved ✓", "تم النقل ✓")
-                    else -> t("Copied ✓", "تم النسخ ✓")
+                    job.kind == Kind.MOVE -> t("Moved", "تم النقل")
+                    else -> t("Copied", "تم النسخ")
                 }
             }
             Kind.EXTRACT -> {
@@ -295,7 +298,7 @@ class TransferService : Service() {
                 if (count > 0) Fs.notifyMediaChanged(this, listOf(job.dst))
                 msg = when {
                     cancelled -> t("Extraction cancelled", "تم إلغاء الفك")
-                    ok -> t("Extracted $count files ✓", "تم فك $count ملف ✓")
+                    ok -> t("Extracted $count files", "تم فك $count ملف")
                     else -> t("Could not extract archive", "تعذّر فك الأرشيف")
                 }
             }
@@ -351,7 +354,7 @@ class TransferService : Service() {
         if (forceNote) {
             val pct = if (st.total > 0) (st.done * 100 / st.total).toInt().coerceIn(0, 100) else 0
             val speedStr = if (st.paused) t("Paused", "متوقف مؤقتًا")
-                           else if (st.speedBps > 0) "${st.speedBps.human()}/s · ETA ${formatEta(st.etaSec)}"
+                           else if (st.speedBps > 0) formatSpeedEta(st.speedBps, st.etaSec)
                            else "${st.done.human()} / ${st.total.human()}"
             val text = if (st.fileName.isNotEmpty()) "${st.fileName} · $speedStr" else speedStr
             getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNote(st.title, text, pct, st.paused))
