@@ -2,7 +2,7 @@ package com.sahl.files
 
 import android.Manifest
 import android.app.Activity
-import android.app.AlertDialog
+import android.app.Dialog
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Intent
@@ -16,10 +16,10 @@ import android.os.Handler
 import android.os.Looper
 import android.view.Gravity
 import android.view.ViewGroup.LayoutParams.WRAP_CONTENT
+import android.widget.FrameLayout
 import android.widget.ImageView
 import android.widget.LinearLayout
 import android.widget.ScrollView
-import android.widget.Switch
 import android.widget.TextView
 import com.google.zxing.BarcodeFormat
 import com.google.zxing.qrcode.QRCodeWriter
@@ -47,8 +47,8 @@ class ShareActivity : Activity(), Lan.Events {
     private lateinit var peersBox: LinearLayout
     private lateinit var historyBox: LinearLayout
     private lateinit var statusTv: TextView
-    private var recvDialog: Pair<AlertDialog, (String, Int) -> Unit>? = null
-    private var asking: AlertDialog? = null
+    private var recvDialog: Pair<Dialog, (String, Int) -> Unit>? = null
+    private var asking: Dialog? = null
 
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
@@ -60,6 +60,11 @@ class ShareActivity : Activity(), Lan.Events {
             checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         ShareService.start(this)
+    }
+
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
     }
 
     override fun onNewIntent(i: Intent) {
@@ -140,11 +145,20 @@ class ShareActivity : Activity(), Lan.Events {
         val me = cardBox()
         meTv = label("", 16f, C.TEXT, true)
         statusTv = label("", 13f, C.SUB)
+        val phoneBadge = FrameLayout(this).apply {
+            background = round(C.SEL, 14)
+            addView(SahlUi.iconView(this@ShareActivity, R.drawable.ic_sahl_phone, 24, C.GREEN),
+                FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER))
+        }
         me.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(label("📱", 28f), lp(WRAP_CONTENT).margins(this@ShareActivity, r = 12))
+            addView(phoneBadge, LinearLayout.LayoutParams(dp(44), dp(44)).apply { marginEnd = dp(12) })
             addView(LinearLayout(this@ShareActivity).apply { orientation = LinearLayout.VERTICAL; addView(meTv); addView(statusTv) }, lp(0, WRAP_CONTENT, 1f))
-            addView(iconBtn("✎") { ask(t("Name shown to other devices", "الاسم الظاهر للأجهزة الأخرى"), Lan.alias(this@ShareActivity)) { Lan.setAlias(this@ShareActivity, it); refreshMe(); ShareService.inst?.discovery?.announce() } })
+            addView(iconResBtn(R.drawable.ic_sahl_edit, C.TEXT) {
+                ask(t("Name shown to other devices", "الاسم الظاهر للأجهزة الأخرى"), Lan.alias(this@ShareActivity)) {
+                    Lan.setAlias(this@ShareActivity, it); refreshMe(); ShareService.inst?.discovery?.announce()
+                }
+            })
         })
         me.addView(toggle(t("Keep receiving after I close this screen", "استمر في الاستلام بعد إغلاق هذه الشاشة"), "background"))
         me.addView(toggle(t("Accept files without asking", "قبول الملفات دون سؤال"), "quick"))
@@ -172,7 +186,7 @@ class ShareActivity : Activity(), Lan.Events {
                     text = clip; items = emptyList()
                     ShareService.inst?.server?.sharedClip = clip
                     refreshSend()
-                    toast(t("Clipboard ready to send ✓", "الحافظة جاهزة للإرسال ✓"))
+                    toast(t("Clipboard ready to send", "الحافظة جاهزة للإرسال"))
                 }
             }, lp(0, WRAP_CONTENT, 1f).margins(this@ShareActivity, r = 6))
             addView(button(t("Clear", "مسح"), false) { items = emptyList(); text = null; refreshSend() }, lp(0, WRAP_CONTENT, 0.8f))
@@ -181,11 +195,11 @@ class ShareActivity : Activity(), Lan.Events {
 
         // nearby
         col.addView(LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(4), dp(6), 0, dp(4))
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPaddingRelative(dp(4), dp(6), 0, dp(4))
             addView(label(t("Nearby devices", "الأجهزة القريبة"), 16f, C.TEXT, true), lp(0, WRAP_CONTENT, 1f))
-            addView(iconBtn("↻") { Lan.peers.clear(); drawPeers(); ShareService.inst?.discovery?.announce() })
-            addView(iconBtn("⌕") { scan() })
-            addView(iconBtn("＋") { addByIp() })
+            addView(iconResBtn(R.drawable.ic_sahl_refresh, C.TEXT) { Lan.peers.clear(); drawPeers(); ShareService.inst?.discovery?.announce() })
+            addView(iconResBtn(R.drawable.ic_sahl_search, C.TEXT) { scan() })
+            addView(iconResBtn(R.drawable.ic_sahl_add, C.GREEN) { addByIp() })
         })
         peersBox = LinearLayout(this).apply { orientation = LinearLayout.VERTICAL }
         col.addView(peersBox, lp().margins(this, b = 12))
@@ -216,6 +230,7 @@ class ShareActivity : Activity(), Lan.Events {
             addView(label(t("Recent transfers", "التحويلات الأخيرة"), 15f, C.GREEN, true), lp(0, WRAP_CONTENT, 1f))
             addView(TextView(this@ShareActivity).apply {
                 text = t("Clear", "مسح"); textSize = 13f; setTextColor(C.SUB); setPadding(dp(8), dp(4), dp(4), dp(4))
+                SahlUi.applyFont(this, true)
                 setOnClickListener { Lan.clearHistory(this@ShareActivity); drawHistory() }
             })
         })
@@ -224,9 +239,20 @@ class ShareActivity : Activity(), Lan.Events {
         col.addView(histCard, lp().margins(this, b = 12))
         drawHistory()
 
-        col.addView(button(t("📂  Open received files", "📂  فتح الملفات المستلمة"), false) {
-            startActivity(Intent(this, MainActivity::class.java).putExtra("path", Fs.received.apply { mkdirs() }.absolutePath).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
-        })
+        val openRecBtn = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            gravity = Gravity.CENTER
+            setPadding(dp(18), dp(11), dp(18), dp(11))
+            background = ripple(round(Color.TRANSPARENT, 24, C.GREEN))
+            isClickable = true
+            addView(SahlUi.iconView(this@ShareActivity, R.drawable.ic_sahl_folder, 18, C.GREEN),
+                LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(8) })
+            addView(label(t("Open received files", "فتح الملفات المستلمة"), 15f, C.GREEN, true))
+            setOnClickListener {
+                startActivity(Intent(this@ShareActivity, MainActivity::class.java).putExtra("path", Fs.received.apply { mkdirs() }.absolutePath).addFlags(Intent.FLAG_ACTIVITY_CLEAR_TOP or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+            }
+        }
+        col.addView(openRecBtn)
         col.addView(label(t("Works with the LocalSend app on Windows, Mac, Linux, iPhone and Android. Same Wi-Fi only; nothing goes through the internet.",
             "يعمل مع تطبيق LocalSend على ويندوز وماك ولينكس وآيفون وأندرويد. على نفس الواي فاي فقط؛ لا يمر شيء عبر الإنترنت."), 12f, C.SUB)
             .apply { setPadding(dp(6), dp(14), dp(6), 0); gravity = Gravity.CENTER })
@@ -241,14 +267,10 @@ class ShareActivity : Activity(), Lan.Events {
         refreshMe(); refreshSend()
     }
 
-    private fun toggle(text: String, key: String) = LinearLayout(this).apply {
-        orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(0, dp(8), 0, 0)
-        addView(label(text, 14f), lp(0, WRAP_CONTENT, 1f))
-        addView(Switch(this@ShareActivity).apply {
-            isChecked = prefs.getBoolean(key, false)
-            setOnCheckedChangeListener { _, on -> prefs.edit().putBoolean(key, on).apply() }
-        })
-    }
+    private fun toggle(text: String, key: String) =
+        SahlUi.SahlToggleRow(this, text, prefs.getBoolean(key, false)) { on ->
+            prefs.edit().putBoolean(key, on).apply()
+        }
 
     private fun refreshMe() {
         if (!::meTv.isInitialized) return
@@ -302,9 +324,18 @@ class ShareActivity : Activity(), Lan.Events {
         }
         val df = DateFormat.getTimeInstance(DateFormat.SHORT)
         for (h in list.take(8)) {
-            val arrow = if (h.dir == "out") "⬆" else "⬇"
-            val row = label("$arrow ${h.summary} · ${h.peer} · ${df.format(Date(h.at))}", 13f, C.TEXT).apply {
-                setPadding(0, dp(4), 0, dp(4))
+            val isOut = h.dir == "out"
+            val row = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL
+                gravity = Gravity.CENTER_VERTICAL
+                setPadding(0, dp(5), 0, dp(5))
+                addView(SahlUi.iconView(
+                    this@ShareActivity,
+                    if (isOut) R.drawable.ic_sahl_upload else R.drawable.ic_sahl_download,
+                    16,
+                    if (isOut) C.GREEN else C.GOLD
+                ), LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(8) })
+                addView(label("${h.summary} · ${h.peer} · ${df.format(Date(h.at))}", 13f, C.TEXT), lp(0, WRAP_CONTENT, 1f))
                 setOnClickListener {
                     if (h.path.isNotEmpty()) {
                         val f = File(h.path)
@@ -319,9 +350,9 @@ class ShareActivity : Activity(), Lan.Events {
     private fun refreshSend() {
         if (!::sendTv.isInitialized) return
         sendTv.text = when {
-            text != null -> "💬 " + text!!.take(80)
+            text != null -> t("Message: ", "رسالة: ") + text!!.take(80)
             items.isEmpty() -> t("Nothing yet. Pick files or text, then tap a device below.", "لا شيء بعد. اختر ملفات أو نصًا ثم اضغط على جهاز بالأسفل.")
-            items.size == 1 -> "📄 ${items[0].name} · ${items[0].size.human()}"
+            items.size == 1 -> "${items[0].name} · ${items[0].size.human()}"
             else -> t("${items.size} files · ${items.sumOf { it.size }.human()}", "${items.size} ملف · ${items.sumOf { it.size }.human()}")
         }
         webShare()
@@ -334,19 +365,25 @@ class ShareActivity : Activity(), Lan.Events {
         peersBox.removeAllViews()
         val list = Lan.peers.values.sortedBy { it.alias.lowercase() }
         if (list.isEmpty()) {
-            peersBox.addView(label(t("Looking… Open LocalSend or Sahl Share on the other device.\nNot showing? Tap ⌕ to search the network or ＋ to add by address.",
-                "جارٍ البحث… افتح LocalSend أو سهل للمشاركة على الجهاز الآخر.\nلا يظهر؟ اضغط ⌕ للبحث في الشبكة أو ＋ للإضافة بالعنوان."), 13f, C.SUB).apply { setPadding(dp(6), dp(8), dp(6), dp(8)) })
+            peersBox.addView(label(t("Looking… Open LocalSend or Sahl Share on the other device.\nNot showing? Tap Search to scan the network or Add to enter an address.",
+                "جارٍ البحث… افتح LocalSend أو سهل للمشاركة على الجهاز الآخر.\nلا يظهر؟ اضغط البحث لفحص الشبكة أو الإضافة لإدخال عنوان."), 13f, C.SUB).apply { setPadding(dp(6), dp(8), dp(6), dp(8)) })
             return
         }
         for (p in list) peersBox.addView(LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = ripple(round(C.CARD, 16)); setPadding(dp(14), dp(12), dp(14), dp(12))
-            addView(label(p.icon, 26f), lp(WRAP_CONTENT).margins(this@ShareActivity, r = 12))
+            background = ripple(round(C.CARD, 16, C.LINE)); setPadding(dp(14), dp(12), dp(14), dp(12))
+            val devIcon = FrameLayout(this@ShareActivity).apply {
+                background = round(C.BG, 12)
+                addView(SahlUi.iconView(this@ShareActivity, p.iconRes, 22, C.GREEN),
+                    FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER))
+            }
+            addView(devIcon, LinearLayout.LayoutParams(dp(40), dp(40)).apply { marginEnd = dp(12) })
             addView(LinearLayout(this@ShareActivity).apply {
                 orientation = LinearLayout.VERTICAL
                 addView(label(p.alias, 15f, C.TEXT, true)); addView(label(p.ip, 12f, C.SUB))
             }, lp(0, WRAP_CONTENT, 1f))
-            addView(label(t("Send ➜", "إرسال ➜"), 14f, C.GREEN, true))
+            addView(SahlUi.statusPill(this@ShareActivity, t("Send", "إرسال"), C.SEL, C.GREEN, R.drawable.ic_sahl_send),
+                LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT).apply { marginStart = dp(8) })
             setOnClickListener { sendTo(p) }
         }, lp().margins(this, b = 8))
     }
@@ -373,12 +410,15 @@ class ShareActivity : Activity(), Lan.Events {
         Thread {
             val result = if (msg != null) Lan.sendText(this, p, msg)
                 else Lan.send(this, p, its) { name, done, total -> set("$name · ${done.human()} / ${total.human()}", if (done == 0L) -1 else (done * 100 / total).toInt()) }
-            if (result.contains("✓")) {
-                val summary = if (msg != null) "💬 " + msg.take(60) else if (its.size == 1) its[0].name else t("${its.size} files", "${its.size} ملف")
+            if (result.ok) {
+                val summary = if (msg != null) t("Message: ", "رسالة: ") + msg.take(60) else if (its.size == 1) its[0].name else t("${its.size} files", "${its.size} ملف")
                 val tot = if (msg != null) msg.length.toLong() else its.sumOf { it.size }
                 Lan.recordHistory(this, "out", p.alias, summary, tot)
             }
-            main.post { d.dismiss(); drawHistory(); dialog().setMessage(result).setPositiveButton(t("OK", "موافق"), null).show() }
+            main.post {
+                d.dismiss(); drawHistory()
+                SahlUi.sahlDialog(this, message = result.message, positiveText = t("OK", "موافق"))
+            }
         }.start()
     }
 
@@ -397,11 +437,16 @@ class ShareActivity : Activity(), Lan.Events {
     override fun ask(r: Lan.Request) {
         if (asking?.isShowing == true) return
         val list = r.names.take(8).joinToString("\n") { "• $it" } + if (r.names.size > 8) "\n…" else ""
-        asking = dialog().setTitle(t("${r.from} wants to send ${r.names.size} files (${r.total.human()})", "${r.from} يريد إرسال ${r.names.size} ملف (${r.total.human()})"))
-            .setMessage(list).setCancelable(false)
-            .setPositiveButton(t("Accept", "قبول")) { _, _ -> ShareService.waiting.remove(r); r.answer(true) }
-            .setNegativeButton(t("Decline", "رفض")) { _, _ -> ShareService.waiting.remove(r); r.answer(false) }
-            .show()
+        asking = SahlUi.sahlDialog(
+            a = this,
+            title = t("${r.from} wants to send ${r.names.size} files (${r.total.human()})", "${r.from} يريد إرسال ${r.names.size} ملف (${r.total.human()})"),
+            message = list,
+            positiveText = t("Accept", "قبول"),
+            onPositive = { ShareService.waiting.remove(r); r.answer(true) },
+            negativeText = t("Decline", "رفض"),
+            onNegative = { ShareService.waiting.remove(r); r.answer(false) },
+            cancelable = false
+        )
     }
 
     override fun progress(name: String, done: Long, total: Long) {
@@ -414,13 +459,16 @@ class ShareActivity : Activity(), Lan.Events {
     @Volatile private var lastFile: File? = null
     override fun received(f: File) { lastFile = f }
 
-    private var doneDialog: AlertDialog? = null
+    private var doneDialog: Dialog? = null
     override fun finished(count: Int, from: String) {
         recvDialog?.first?.dismiss(); recvDialog = null
         doneDialog?.dismiss()
-        doneDialog = dialog().setTitle(t("Received $count files ✓", "تم استلام $count ملف ✓"))
-            .setMessage(t("From $from · saved in Download/Sahl Files", "من $from · محفوظة في التنزيلات/Sahl Files"))
-            .setPositiveButton(if (count == 1) t("Open", "فتح") else t("Show files", "عرض الملفات")) { _, _ ->
+        doneDialog = SahlUi.sahlDialog(
+            a = this,
+            title = t("Received $count files", "تم استلام $count ملف"),
+            message = t("From $from · saved in Download/Sahl Files", "من $from · محفوظة في التنزيلات/Sahl Files"),
+            positiveText = if (count == 1) t("Open", "فتح") else t("Show files", "عرض الملفات"),
+            onPositive = {
                 val f = lastFile
                 if (count == 1 && f != null && f.exists()) {
                     when {
@@ -429,9 +477,11 @@ class ShareActivity : Activity(), Lan.Events {
                         else -> startActivity(Intent(this, ViewerActivity::class.java).putExtra("path", f.absolutePath))
                     }
                 } else showInFolder(f)
-            }
-            .setNeutralButton(if (count == 1) t("Show in folder", "عرض في المجلد") else null) { _, _ -> showInFolder(lastFile) }
-            .setNegativeButton(t("Close", "إغلاق"), null).show()
+            },
+            neutralText = if (count == 1) t("Show in folder", "عرض في المجلد") else null,
+            onNeutral = if (count == 1) { _ -> showInFolder(lastFile) } else null,
+            negativeText = t("Close", "إغلاق")
+        )
         drawHistory()
     }
 
@@ -442,10 +492,16 @@ class ShareActivity : Activity(), Lan.Events {
     }
 
     override fun message(from: String, text: String) {
-        dialog().setTitle(t("Message from $from", "رسالة من $from")).setMessage(text)
-            .setPositiveButton(t("Copy", "نسخ")) { _, _ ->
-                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("text", text)); toast(t("Copied ✓", "تم النسخ ✓"))
-            }
-            .setNegativeButton(t("Close", "إغلاق"), null).show()
+        SahlUi.sahlDialog(
+            a = this,
+            title = t("Message from $from", "رسالة من $from"),
+            message = text,
+            positiveText = t("Copy", "نسخ"),
+            onPositive = {
+                getSystemService(ClipboardManager::class.java).setPrimaryClip(ClipData.newPlainText("text", text))
+                toast(t("Copied", "تم النسخ"))
+            },
+            negativeText = t("Close", "إغلاق")
+        )
     }
 }

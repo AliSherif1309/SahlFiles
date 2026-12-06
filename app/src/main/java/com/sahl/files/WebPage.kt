@@ -12,8 +12,8 @@ object WebPage {
 <html><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
 <title>Sahl Files · ${esc(device)}</title>
 <style>
-:root{--g:#0E6B4E;--gold:#C9A227;--bg:#F6F4EE;--card:#fff;--t:#1B2420;--s:#6B746F;--line:#E8E4DA;--sel:#E3F0EA}
-@media(prefers-color-scheme:dark){:root{--bg:#0B1512;--card:#15241F;--t:#EDEBE3;--s:#9BA89F;--line:#22332D;--sel:#1F3B31}}
+:root{--g:#0B5D4B;--gold:#D4AF37;--bg:#F7F5EE;--card:#fff;--t:#17221E;--s:#5E6B65;--line:#E4E0D5;--sel:#E0F0E9}
+@media(prefers-color-scheme:dark){:root{--g:#1E8A70;--gold:#E2C25B;--bg:#0F1715;--card:#162320;--t:#EDEBE3;--s:#96A59E;--line:#243631;--sel:#1E3A32}}
 *{box-sizing:border-box}body{margin:0;background:var(--bg);color:var(--t);font:15px system-ui,-apple-system,"Segoe UI",Tahoma,sans-serif}
 header{position:sticky;top:0;z-index:5;background:var(--bg);padding:14px 18px 8px;border-bottom:1px solid var(--line)}
 h1{font-size:20px;margin:0}h1 b{color:var(--gold)}.s{color:var(--s);font-size:13px}
@@ -66,8 +66,8 @@ tr.on{background:var(--sel)}
     <label class="btn">⬆ Upload files · رفع ملفات<input id="pick" type="file" multiple class="hide"></label>
     <label class="btn">📂 Upload folder · رفع مجلد<input id="pickdir" type="file" webkitdirectory directory multiple class="hide"></label>
     <button class="btn o" onclick="mk()">＋ Folder · مجلد</button>
-    <a class="btn o" id="zipdl">🗜 Download folder (zip)</a>
-    <label class="s"><input type="checkbox" id="hid" onchange="ls(P)"> hidden files</label>
+    <a class="btn o" id="zipdl">🗜 Download folder (zip) · تنزيل المجلد (zip)</a>
+    <label class="s"><input type="checkbox" id="hid" onchange="ls(P)"> hidden files · الملفات المخفية</label>
    </div>
    <div class="bar-ctl">
     <input type="search" id="pf" class="ctl" placeholder="Filter by name · تصفية بالاسم" oninput="renderList()">
@@ -162,7 +162,7 @@ async function api(u,opt){const r=await fetch(u,opt);if(r.status==401||r.status=
 async function go(){C=${'$'}('code').value.trim();const r=await fetch('/fs/info?c='+C);
  if(r.status!=200){${'$'}('err').textContent=r.status==429?'Too many tries · محاولات كثيرة':'Wrong code · رمز خاطئ';return}
  sessionStorage.setItem('c',C);const j=await r.json();
- ${'$'}('dev').textContent=j.device+' · free '+size(j.free)+' of '+size(j.total);
+ ${'$'}('dev').textContent=j.device+' · free '+size(j.free)+' of '+size(j.total)+' · متاح '+size(j.free)+' من '+size(j.total);
  ${'$'}('note').textContent=j.full?'':'Showing the Received folder only. To see all phone files, turn on “Let the browser see all my files” in Sahl Share. · يعرض مجلد المستلمة فقط.';
  ${'$'}('login').classList.add('hide');${'$'}('app').classList.remove('hide');
  P=decodeURIComponent(location.hash.slice(1))||'/';ls(P);shared()}
@@ -172,11 +172,11 @@ function selUI(){const n=SEL.size;${'$'}('selbar').classList.toggle('hide',!n);$
  document.querySelectorAll('#list tr[data-n]').forEach(tr=>{const on=SEL.has(tr.dataset.n);tr.classList.toggle('on',on);tr.querySelector('input').checked=on})}
 function selAll(on){if(on)VIS.forEach(i=>SEL.add(i.n));else SEL.clear();selUI()}
 function dlSel(){if(!SEL.size)return;location.href='/fs/zipsel'+q(P,'&names='+encodeURIComponent(JSON.stringify([...SEL])))}
-async function rmSel(){if(!SEL.size||!confirm('Move '+SEL.size+' items to the Recycle bin on the phone?'))return;
- let bad=0;for(const n of [...SEL]){const r=await api('/fs/delete'+q(join(P,n)));if(r.status!=200)bad++}if(bad)alert(bad+' could not be deleted');SEL.clear();ls(P)}
+async function rmSel(){if(!SEL.size||!confirm('Move '+SEL.size+' items to the Recycle bin on the phone? · نقل '+SEL.size+' عنصر إلى المحذوفات على الهاتف؟'))return;
+ let bad=0;for(const n of [...SEL]){const r=await api('/fs/delete'+q(join(P,n)));if(r.status!=200)bad++}if(bad)alert(bad+' could not be deleted · تعذّر حذف '+bad);SEL.clear();ls(P)}
 async function ls(path){const r=await api('/fs/ls'+q(path,${'$'}('hid').checked?'&h=1':''));if(r.status!=200){if(path!='/')ls('/');return}
  const j=await r.json();if(j.path!=P)SEL.clear();P=j.path;ITEMS=j.items;location.hash=encodeURIComponent(P);
- const parts=P.split('/').filter(x=>x);let acc='',h='<a href="#" onclick="ls(\'/\');return false">📱 Phone</a>';
+ const parts=P.split('/').filter(x=>x);let acc='',h='<a href="#" onclick="ls(\'/\');return false">📱 Phone · الهاتف</a>';
  for(const p of parts){acc+='/'+p;const a=acc;h+='<span>›</span><a href="#" data-p="'+encodeURIComponent(a)+'" onclick="ls(decodeURIComponent(this.dataset.p));return false"></a>'}
  ${'$'}('crumb').innerHTML=h;const links=${'$'}('crumb').querySelectorAll('a[data-p]');parts.forEach((p,i)=>links[i].textContent=p);
  ${'$'}('zipdl').href='/fs/zip'+q(P);
@@ -205,7 +205,7 @@ function renderList(){
   ic.append(box);tr.append(ic);
   const n=document.createElement('td');n.className='n';const a=document.createElement('a');a.href='#';a.textContent=it.n;
   a.onclick=e=>{e.preventDefault();it.d?ls(full):openF(full,it.n)};n.append(a);
-  const sub=document.createElement('div');sub.className='s';sub.textContent=(it.d?it.s+' items':size(it.s))+' · '+new Date(it.m).toLocaleString();n.append(sub);tr.append(n);
+  const sub=document.createElement('div');sub.className='s';sub.textContent=(it.d?it.s+' items · عنصر':size(it.s))+' · '+new Date(it.m).toLocaleString();n.append(sub);tr.append(n);
   const act=document.createElement('td');act.className='r act';
   const dl=document.createElement('a');dl.textContent=it.d?'🗜':'⬇';dl.title='Download';dl.href=it.d?'/fs/zip'+q(full):'/fs/get'+q(full,'&dl=1');act.append(dl);
   const rn=document.createElement('a');rn.textContent='✎';rn.title='Rename';rn.onclick=()=>ren(full,it.n);act.append(rn);
@@ -220,8 +220,8 @@ function openF(full,name){const u='/fs/get'+q(full);const v=${'$'}('vbox');v.inn
  v.append(el);${'$'}('view').classList.remove('hide')}
 function closeV(){${'$'}('vbox').innerHTML='';${'$'}('view').classList.add('hide')}
 async function mk(){const n=prompt('New folder name · اسم المجلد');if(!n)return;await api('/fs/mkdir'+q(P,'&n='+encodeURIComponent(n)));ls(P)}
-async function ren(full,old){const n=prompt('New name · الاسم الجديد',old);if(!n||n==old)return;const r=await api('/fs/rename'+q(full,'&n='+encodeURIComponent(n)));if(r.status!=200)alert('Could not rename');ls(P)}
-async function rm(full,name){if(!confirm('Move “'+name+'” to the Recycle bin on the phone?'))return;const r=await api('/fs/delete'+q(full));if(r.status!=200)alert('Could not delete');ls(P)}
+async function ren(full,old){const n=prompt('New name · الاسم الجديد',old);if(!n||n==old)return;const r=await api('/fs/rename'+q(full,'&n='+encodeURIComponent(n)));if(r.status!=200)alert('Could not rename · تعذّرت إعادة التسمية');ls(P)}
+async function rm(full,name){if(!confirm('Move “'+name+'” to the Recycle bin on the phone? · نقل «'+name+'» إلى المحذوفات على الهاتف؟'))return;const r=await api('/fs/delete'+q(full));if(r.status!=200)alert('Could not delete · تعذّر الحذف');ls(P)}
 function up(file,rel,last,count){return new Promise(res=>{const row=document.createElement('div');row.innerHTML='<div class="s"><span></span> · <b></b></div><div class="bar"><i></i></div>';
  row.querySelector('span').textContent=rel||file.name;${'$'}('ups').append(row);const x=new XMLHttpRequest();
  x.open('POST','/fs/put'+q(P,'&n='+encodeURIComponent(rel||file.name)+(last?'&last=1&count='+count:'')));

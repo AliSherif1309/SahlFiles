@@ -67,7 +67,12 @@ object Lan {
     // ---------------------------------------------------------------- nearby devices
 
     class Peer(val alias: String, val ip: String, val port: Int, val https: Boolean, val type: String, val fp: String, var seen: Long = System.currentTimeMillis()) {
-        val icon get() = when (type) { "desktop" -> "💻"; "web" -> "🌐"; "headless", "server" -> "🖥"; else -> "📱" }
+        val iconRes: Int get() = when (type) {
+            "desktop" -> R.drawable.ic_sahl_desktop
+            "web" -> R.drawable.ic_sahl_web
+            "headless", "server" -> R.drawable.ic_sahl_server
+            else -> R.drawable.ic_sahl_phone
+        }
         fun url(path: String) = "${if (https) "https" else "http"}://$ip:$port$path"
     }
 
@@ -227,21 +232,23 @@ object Lan {
         if (size < 0) null else Item(name, size, c.contentResolver.getType(u) ?: Fs.mime(name)) { c.contentResolver.openInputStream(u)!! }
     } catch (_: Exception) { null }
 
-    /** Sends to a LocalSend-compatible device. Returns a message for the user. Blocking. */
-    fun send(c: Context, peer: Peer, items: List<Item>, tick: (String, Long, Long) -> Unit): String {
+    data class SendResult(val ok: Boolean, val message: String)
+
+    /** Sends to a LocalSend-compatible device. Returns a structured result for the user. Blocking. */
+    fun send(c: Context, peer: Peer, items: List<Item>, tick: (String, Long, Long) -> Unit): SendResult {
         val files = JSONObject(); val ids = items.mapIndexed { i, _ -> "f$i-" + UUID.randomUUID().toString().take(8) }
         items.forEachIndexed { i, it ->
             files.put(ids[i], JSONObject().put("id", ids[i]).put("fileName", it.name).put("size", it.size).put("fileType", it.mime))
         }
         tick(t("Waiting for ${peer.alias} to accept…", "بانتظار موافقة ${peer.alias}…"), 0, 1)
         val (code, text) = try { postJson(peer.url("/api/localsend/v2/prepare-upload"), JSONObject().put("info", info(c)).put("files", files), 120_000) }
-                           catch (e: Exception) { return t("Could not reach ${peer.alias}", "تعذّر الوصول إلى ${peer.alias}") }
+                           catch (e: Exception) { return SendResult(false, t("Could not reach ${peer.alias}", "تعذّر الوصول إلى ${peer.alias}")) }
         when (code) {
             200 -> {}
-            204 -> return t("Nothing needed to be sent", "لا يوجد ما يلزم إرساله")
-            401, 403 -> return t("${peer.alias} declined", "رفض ${peer.alias}")
-            409 -> return t("${peer.alias} is busy with another transfer", "${peer.alias} مشغول بنقل آخر")
-            else -> return t("Error from ${peer.alias} ($code)", "خطأ من ${peer.alias} ($code)")
+            204 -> return SendResult(true, t("Nothing needed to be sent", "لا يوجد ما يلزم إرساله"))
+            401, 403 -> return SendResult(false, t("${peer.alias} declined", "رفض ${peer.alias}"))
+            409 -> return SendResult(false, t("${peer.alias} is busy with another transfer", "${peer.alias} مشغول بنقل آخر"))
+            else -> return SendResult(false, t("Error from ${peer.alias} ($code)", "خطأ من ${peer.alias} ($code)"))
         }
         val res = JSONObject(text); val session = res.getString("sessionId"); val tokens = res.optJSONObject("files") ?: JSONObject()
         val total = items.filterIndexed { i, _ -> tokens.has(ids[i]) }.sumOf { it.size }.coerceAtLeast(1)
@@ -270,16 +277,16 @@ object Lan {
                 } finally {
                     cancelCon?.disconnect()
                 }
-                return t("Stopped after $sent of ${items.size} files", "توقف بعد $sent من ${items.size} ملف")
+                return SendResult(false, t("Stopped after $sent of ${items.size} files", "توقف بعد $sent من ${items.size} ملف"))
             } finally {
                 con?.disconnect()
             }
         }
-        return t("Sent $sent files to ${peer.alias} ✓", "تم إرسال $sent ملف إلى ${peer.alias} ✓")
+        return SendResult(true, t("Sent $sent files to ${peer.alias}", "تم إرسال $sent ملف إلى ${peer.alias}"))
     }
 
     /** A text message, shown on the other device (LocalSend "message"). */
-    fun sendText(c: Context, peer: Peer, text: String): String {
+    fun sendText(c: Context, peer: Peer, text: String): SendResult {
         val bytes = text.toByteArray()
         val files = JSONObject().put("t1", JSONObject().put("id", "t1").put("fileName", "message.txt").put("size", bytes.size).put("fileType", "text/plain").put("preview", text))
         return try {
@@ -296,8 +303,9 @@ object Lan {
                     }
                 }
             }
-            if (code == 200 || code == 204) t("Message sent ✓", "تم إرسال الرسالة ✓") else t("Not delivered ($code)", "لم تُسلَّم ($code)")
-        } catch (_: Exception) { t("Could not reach ${peer.alias}", "تعذّر الوصول إلى ${peer.alias}") }
+            if (code == 200 || code == 204) SendResult(true, t("Message sent", "تم إرسال الرسالة"))
+            else SendResult(false, t("Not delivered ($code)", "لم تُسلَّم ($code)"))
+        } catch (_: Exception) { SendResult(false, t("Could not reach ${peer.alias}", "تعذّر الوصول إلى ${peer.alias}")) }
     }
 
     private fun enc(s: String) = java.net.URLEncoder.encode(s, "UTF-8")

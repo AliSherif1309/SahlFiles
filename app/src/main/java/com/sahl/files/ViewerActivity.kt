@@ -69,6 +69,8 @@ class ViewerActivity : Activity() {
     private var siblings: List<File> = emptyList()
     @Volatile private var pdf: PdfRenderer? = null
     @Volatile private var pfd: ParcelFileDescriptor? = null
+    @Volatile private var pdfTargetWidth: Int = 0
+    private var pdfAdapter: BaseAdapter? = null
     private var wrap = true
 
     override fun onCreate(b: Bundle?) {
@@ -78,11 +80,12 @@ class ViewerActivity : Activity() {
         title = label("", 17f, C.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(8), 0, dp(8), 0) }
         val bar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(8), dp(6), dp(4))
-            addView(iconBtn(if (isAr) "→" else "←") { finish() })
+            addView(iconResBtn(R.drawable.ic_sahl_back, C.TEXT) { finish() })
             addView(title, lp(0, WRAP_CONTENT, 1f))
-            addView(iconBtn("↗") { Fs.share(this@ViewerActivity, listOf(file)) })
+            addView(iconResBtn(R.drawable.ic_sahl_open_in, C.TEXT) { Fs.share(this@ViewerActivity, listOf(file)) })
             addView(TextView(this@ViewerActivity).apply {
                 text = t("Open with…", "فتح بواسطة…"); textSize = 13f; setTextColor(C.GREEN)
+                SahlUi.applyFont(this, true)
                 setPadding(dp(12), dp(8), dp(12), dp(8)); background = ripple(round(Color.TRANSPARENT, 18, C.GREEN))
                 setOnClickListener { Fs.open(this@ViewerActivity, file) }
             })
@@ -97,11 +100,25 @@ class ViewerActivity : Activity() {
         show(file)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
+        if (pdf != null) {
+            val newW = resources.displayMetrics.widthPixels
+            if (newW > 0 && newW != pdfTargetWidth) {
+                pdfTargetWidth = newW
+                pages.evictAll()
+                pdfAdapter?.notifyDataSetChanged()
+            }
+        }
+    }
+
     private fun closePdf() {
         val r = pdf
         val fd = pfd
         pdf = null
         pfd = null
+        pdfAdapter = null
         if (r != null) {
             synchronized(r) {
                 try { r.close() } catch (_: Exception) {}
@@ -176,6 +193,7 @@ class ViewerActivity : Activity() {
             body.addView(w, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
             body.addView(TextView(this).apply {
                 text = t("Source", "المصدر"); textSize = 12f; setTextColor(Color.WHITE)
+                SahlUi.applyFont(this, true)
                 setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
                 setOnClickListener { drawText(s, raw, cut, false) }
             }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
@@ -184,7 +202,7 @@ class ViewerActivity : Activity() {
 
         val tv = TextView(this).apply {
             text = s; textSize = if (code) 13f else 16f; setTextColor(C.TEXT); setTextIsSelectable(true)
-            typeface = if (code) Typeface.MONOSPACE else Typeface.DEFAULT
+            typeface = if (code) Typeface.MONOSPACE else SahlUi.font(this@ViewerActivity)
             setLineSpacing(0f, if (code) 1.1f else 1.35f)
             setPadding(dp(16), dp(12), dp(16), dp(64))
             textDirection = View.TEXT_DIRECTION_FIRST_STRONG
@@ -199,6 +217,7 @@ class ViewerActivity : Activity() {
 
         val searchEt = android.widget.EditText(this).apply {
             hint = t("Find in file…", "بحث في الملف…"); textSize = 14f; setTextColor(C.TEXT); setHintTextColor(C.SUB); isSingleLine = true
+            SahlUi.applyFont(this)
         }
         val matchTv = label("", 12f, C.SUB).apply { setPadding(dp(6), 0, dp(6), 0) }
         val hits = ArrayList<Int>()
@@ -217,7 +236,7 @@ class ViewerActivity : Activity() {
             hitIdx = ((hitIdx % hits.size) + hits.size) % hits.size
             val sp = android.text.SpannableString(s)
             for ((i, pos) in hits.withIndex()) {
-                val color = if (i == hitIdx) 0xFFC9A227.toInt() else 0x55C9A227
+                val color = if (i == hitIdx) 0xFFD4AF37.toInt() else 0x55D4AF37
                 sp.setSpan(android.text.style.BackgroundColorSpan(color), pos, pos + q.length, android.text.Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
             }
             tv.text = sp
@@ -241,9 +260,9 @@ class ViewerActivity : Activity() {
             setBackgroundColor(C.CARD); setPadding(dp(10), dp(4), dp(10), dp(4))
             addView(searchEt, lp(0, WRAP_CONTENT, 1f))
             addView(matchTv)
-            addView(iconBtn("‹") { if (hits.isNotEmpty()) { hitIdx--; applySearch(true) } })
-            addView(iconBtn("›") { if (hits.isNotEmpty()) { hitIdx++; applySearch(true) } })
-            addView(iconBtn("✕") { searchEt.setText(""); gone(true) })
+            addView(iconResBtn(R.drawable.ic_sahl_chevron_start, C.TEXT) { if (hits.isNotEmpty()) { hitIdx--; applySearch(true) } })
+            addView(iconResBtn(R.drawable.ic_sahl_chevron_end, C.TEXT) { if (hits.isNotEmpty()) { hitIdx++; applySearch(true) } })
+            addView(iconResBtn(R.drawable.ic_sahl_close, C.TEXT) { searchEt.setText(""); gone(true) })
             gone(true)
         }
 
@@ -257,26 +276,38 @@ class ViewerActivity : Activity() {
         val fabRow = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         }
-        fabRow.addView(TextView(this).apply {
-            text = "🔍"; textSize = 14f; setTextColor(Color.WHITE)
-            setPadding(dp(12), dp(8), dp(12), dp(8)); background = round(C.GREEN, 18)
+        val searchPill = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+            setPadding(dp(12), dp(8), dp(12), dp(8)); background = ripple(round(C.GREEN, 18))
+            isClickable = true
+            addView(SahlUi.iconView(this@ViewerActivity, R.drawable.ic_sahl_search, 16, Color.WHITE))
             setOnClickListener {
                 searchBar.gone(searchBar.visibility == View.VISIBLE)
                 if (searchBar.visibility == View.VISIBLE) searchEt.requestFocus()
             }
-        }, lp(WRAP_CONTENT).margins(this, r = 8))
-        if (!cut) fabRow.addView(TextView(this).apply {
-            text = t("✎ Edit", "✎ تعديل"); textSize = 13f; setTextColor(Color.WHITE)
-            setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
-            setOnClickListener { editText(raw) }
-        }, lp(WRAP_CONTENT).margins(this, r = 8))
+        }
+        fabRow.addView(searchPill, lp(WRAP_CONTENT).margins(this, r = 8))
+        if (!cut) {
+            val editPill = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER
+                setPadding(dp(14), dp(8), dp(14), dp(8)); background = ripple(round(C.GREEN, 18))
+                isClickable = true
+                addView(SahlUi.iconView(this@ViewerActivity, R.drawable.ic_sahl_edit, 15, Color.WHITE),
+                    LinearLayout.LayoutParams(dp(15), dp(15)).apply { marginEnd = dp(6) })
+                addView(label(t("Edit", "تعديل"), 13f, Color.WHITE, true))
+                setOnClickListener { editText(raw) }
+            }
+            fabRow.addView(editPill, lp(WRAP_CONTENT).margins(this, r = 8))
+        }
         if (isMd) fabRow.addView(TextView(this).apply {
             text = t("Preview", "معاينة"); textSize = 13f; setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, true)
             setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GOLD, 18)
             setOnClickListener { drawText(s, raw, cut, true) }
         }, lp(WRAP_CONTENT).margins(this, r = 8))
         if (code) fabRow.addView(TextView(this).apply {
             text = if (wrap) t("No wrap", "بدون التفاف") else t("Wrap", "التفاف"); textSize = 12f; setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, true)
             setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
             setOnClickListener { wrap = !wrap; drawText(s, raw, cut, false) }
         })
@@ -284,9 +315,9 @@ class ViewerActivity : Activity() {
     }
 
     private fun mdToHtml(md: String): String {
-        val bg = if (C.night) "#0B1512" else "#F6F4EE"
-        val fg = if (C.night) "#EDEBE3" else "#1B2420"
-        val card = if (C.night) "#15241F" else "#FFFFFF"
+        val bg = if (C.night) "#0F1715" else "#F7F5EE"
+        val fg = if (C.night) "#EDEBE3" else "#17221E"
+        val card = if (C.night) "#162320" else "#FFFFFF"
         fun esc(x: String) = x.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
         fun inline(x: String) = esc(x)
             .replace(Regex("`([^`]+)`"), "<code>$1</code>")
@@ -295,7 +326,7 @@ class ViewerActivity : Activity() {
         val sb = StringBuilder("<html><head><meta name='viewport' content='width=device-width,initial-scale=1'><style>" +
             "body{background:$bg;color:$fg;font:16px/1.6 system-ui,sans-serif;padding:16px;margin:0}" +
             "code,pre{background:$card;border-radius:6px;padding:2px 6px;font-family:monospace;font-size:14px}" +
-            "pre{padding:12px;overflow:auto}h1,h2,h3{color:#0E6B4E;margin:16px 0 6px}blockquote{border-left:3px solid #C9A227;margin:8px 0;padding-left:12px;opacity:.85}" +
+            "pre{padding:12px;overflow:auto}h1,h2,h3{color:#0B5D4B;margin:16px 0 6px}blockquote{border-left:3px solid #D4AF37;margin:8px 0;padding-left:12px;opacity:.85}" +
             "</style></head><body>")
         var inCode = false
         for (line in md.lines()) {
@@ -324,7 +355,7 @@ class ViewerActivity : Activity() {
         val code = file.extension.lowercase() !in setOf("txt", "md", "markdown", "srt", "vtt", "nfo", "")
         val ed = android.widget.EditText(this).apply {
             setText(original); textSize = if (code) 13f else 16f; setTextColor(C.TEXT)
-            typeface = if (code) Typeface.MONOSPACE else Typeface.DEFAULT
+            typeface = if (code) Typeface.MONOSPACE else SahlUi.font(this@ViewerActivity)
             gravity = Gravity.TOP or Gravity.START; background = null
             setPadding(dp(16), dp(12), dp(16), dp(80))
             inputType = android.text.InputType.TYPE_CLASS_TEXT or android.text.InputType.TYPE_TEXT_FLAG_MULTI_LINE or android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
@@ -345,7 +376,7 @@ class ViewerActivity : Activity() {
             }
             addView(button(t("Cancel", "إلغاء"), false) {
                 if (ed.text.toString() == original) drawText(original, original, false)
-                else confirm(t("Discard changes?", "تجاهل التعديلات؟"), "", t("Discard", "تجاهل")) { drawText(original, original, false) }
+                else confirm(t("Discard changes?", "تجاهل التعديلات؟"), "", t("Discard", "تجاهل"), destructive = true) { drawText(original, original, false) }
             }, lp(WRAP_CONTENT).margins(this@ViewerActivity, r = 8))
             addView(button(t("Save", "حفظ")) {
                 val txt = ed.text.toString()
@@ -362,7 +393,7 @@ class ViewerActivity : Activity() {
                     main.post {
                         if (isFinishing) return@post
                         if (saved) {
-                            toast(t("Saved ✓", "تم الحفظ ✓"))
+                            toast(t("Saved", "تم الحفظ"))
                             drawText(txt, txt, false)
                         } else {
                             toast(t("Could not save here", "تعذّر الحفظ هنا"))
@@ -392,6 +423,7 @@ class ViewerActivity : Activity() {
         w.loadUrl(url)
         if (html) body.addView(TextView(this).apply {
             text = t("Turn on scripts", "تشغيل السكربتات"); textSize = 12f; setTextColor(Color.WHITE)
+            SahlUi.applyFont(this, true)
             setPadding(dp(14), dp(8), dp(14), dp(8)); background = round(C.GREEN, 18)
             setOnClickListener {
                 confirm(t("Run this page's scripts?", "تشغيل سكربتات الصفحة؟"), t("Only for pages you trust.", "فقط للصفحات التي تثق بها."), t("Run", "تشغيل")) {
@@ -422,12 +454,17 @@ class ViewerActivity : Activity() {
         fun attachNav(list: List<File>) {
             val i = list.indexOfFirst { it.absolutePath == f.absolutePath }
             if (list.size > 1 && i >= 0) {
-                fun nav(sym: String, to: Int, g: Int) = body.addView(TextView(this).apply {
-                    text = sym; textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-                    background = round(0x66000000, 30)
+                fun nav(iconRes: Int, to: Int, g: Int) = body.addView(ImageView(this).apply {
+                    setImageResource(iconRes)
+                    setColorFilter(Color.WHITE)
+                    scaleType = ImageView.ScaleType.CENTER_INSIDE
+                    val p = dp(12)
+                    setPadding(p, p, p, p)
+                    background = ripple(round(0x66000000, 30))
                     setOnClickListener { show(list[(to + list.size) % list.size]) }
                 }, FrameLayout.LayoutParams(dp(52), dp(52), g or Gravity.CENTER_VERTICAL).apply { setMargins(dp(10), 0, dp(10), 0) })
-                nav("‹", i - 1, Gravity.LEFT); nav("›", i + 1, Gravity.RIGHT)
+                nav(R.drawable.ic_sahl_chevron_start, i - 1, Gravity.START)
+                nav(R.drawable.ic_sahl_chevron_end, i + 1, Gravity.END)
                 body.addView(label("${i + 1} / ${list.size}", 13f, Color.WHITE).apply {
                     setPadding(dp(12), dp(4), dp(12), dp(4)); background = round(0x66000000, 14)
                 }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(18) })
@@ -463,8 +500,19 @@ class ViewerActivity : Activity() {
         v.setOnPreparedListener { it.isLooping = false; v.start(); mc.show(0) }
         v.setOnErrorListener { _, _, _ -> toast(t("Can't play this here — opening another app", "لا يمكن تشغيله هنا — فتح تطبيق آخر")); Fs.open(this, f); true }
         body.addView(v, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT, Gravity.CENTER))
-        if (kind(f) == "audio") body.addView(label("🎵\n${f.nameWithoutExtension}", 22f, Color.WHITE).apply { gravity = Gravity.CENTER },
-            FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        if (kind(f) == "audio") {
+            val audioBox = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                gravity = Gravity.CENTER
+                setPadding(dp(24), dp(24), dp(24), dp(24))
+                addView(SahlUi.iconView(this@ViewerActivity, R.drawable.ic_sahl_audio, 64, C.GOLD))
+                addView(label(f.nameWithoutExtension, 20f, Color.WHITE, true).apply {
+                    gravity = Gravity.CENTER
+                    setPadding(0, dp(14), 0, 0)
+                })
+            }
+            body.addView(audioBox, FrameLayout.LayoutParams(MATCH_PARENT, WRAP_CONTENT, Gravity.CENTER))
+        }
         body.setOnClickListener { mc.show(0) }
     }
 
@@ -506,54 +554,60 @@ class ViewerActivity : Activity() {
                     return@post
                 }
                 pfd = fd; pdf = r; pages.evictAll()
+                pdfTargetWidth = resources.displayMetrics.widthPixels.coerceAtLeast(1)
                 body.removeAllViews()
-                val width = resources.displayMetrics.widthPixels
                 val maxDim = 4096
                 val maxPixels = 12_000_000L
-                val lv = ListView(this).apply {
-                    divider = null; setBackgroundColor(if (C.night) 0xFF222222.toInt() else 0xFFE0E0E0.toInt())
-                    adapter = object : BaseAdapter() {
-                        override fun getCount() = r.pageCount
-                        override fun getItem(p: Int) = p
-                        override fun getItemId(p: Int) = p.toLong()
-                        override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
-                            val iv = (convert as? ImageView) ?: ImageView(this@ViewerActivity).apply {
-                                adjustViewBounds = true; setPadding(0, dp(4), 0, dp(4))
-                            }
-                            iv.tag = p
-                            val cached = pages.get(p)
-                            if (cached != null) iv.setImageBitmap(cached)
-                            else {
-                                iv.setImageBitmap(null); iv.minimumHeight = (width * 1.4).toInt()
-                                renderPool.execute {
-                                    val bmp = synchronized(r) {
-                                        if (pdf !== r) return@execute
-                                        r.openPage(p).use { pg ->
-                                            var rw = width.coerceIn(1, maxDim)
-                                            var rh = (rw.toFloat() * pg.height / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
-                                            if (rh > maxDim) {
-                                                val sc = maxDim.toFloat() / rh
-                                                rh = maxDim
-                                                rw = (rw * sc).toInt().coerceAtLeast(1)
-                                            }
-                                            val px = rw.toLong() * rh.toLong()
-                                            if (px > maxPixels) {
-                                                val sc = kotlin.math.sqrt(maxPixels.toDouble() / px.toDouble())
-                                                rw = (rw * sc).toInt().coerceAtLeast(1)
-                                                rh = (rh * sc).toInt().coerceAtLeast(1)
-                                            }
-                                            Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888).also {
-                                                it.eraseColor(Color.WHITE); pg.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
-                                            }
+                val pageAdapter = object : BaseAdapter() {
+                    override fun getCount() = r.pageCount
+                    override fun getItem(p: Int) = p
+                    override fun getItemId(p: Int) = p.toLong()
+                    override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
+                        val iv = (convert as? ImageView) ?: ImageView(this@ViewerActivity).apply {
+                            adjustViewBounds = true; setPadding(0, dp(4), 0, dp(4))
+                        }
+                        val width = pdfTargetWidth.coerceAtLeast(1)
+                        val renderTag = p to width
+                        iv.tag = renderTag
+                        val cached = pages.get(p)
+                        if (cached != null) iv.setImageBitmap(cached)
+                        else {
+                            iv.setImageBitmap(null); iv.minimumHeight = (width * 1.4).toInt()
+                            renderPool.execute {
+                                val bmp = synchronized(r) {
+                                    if (pdf !== r || pdfTargetWidth != width) return@execute
+                                    r.openPage(p).use { pg ->
+                                        var rw = width.coerceIn(1, maxDim)
+                                        var rh = (rw.toFloat() * pg.height / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                                        if (rh > maxDim) {
+                                            val sc = maxDim.toFloat() / rh
+                                            rh = maxDim
+                                            rw = (rw * sc).toInt().coerceAtLeast(1)
+                                        }
+                                        val px = rw.toLong() * rh.toLong()
+                                        if (px > maxPixels) {
+                                            val sc = kotlin.math.sqrt(maxPixels.toDouble() / px.toDouble())
+                                            rw = (rw * sc).toInt().coerceAtLeast(1)
+                                            rh = (rh * sc).toInt().coerceAtLeast(1)
+                                        }
+                                        Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888).also {
+                                            it.eraseColor(Color.WHITE); pg.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
                                         }
                                     }
+                                }
+                                if (pdfTargetWidth == width) {
                                     pages.put(p, bmp)
-                                    main.post { if (iv.tag == p) { iv.minimumHeight = 0; iv.setImageBitmap(bmp) } }
+                                    main.post { if (iv.tag == renderTag) { iv.minimumHeight = 0; iv.setImageBitmap(bmp) } }
                                 }
                             }
-                            return iv
                         }
+                        return iv
                     }
+                }
+                pdfAdapter = pageAdapter
+                val lv = ListView(this).apply {
+                    divider = null; setBackgroundColor(if (C.night) 0xFF222222.toInt() else 0xFFE0E0E0.toInt())
+                    adapter = pageAdapter
                 }
                 body.addView(lv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                 body.addView(label(t("${r.pageCount} pages", "${r.pageCount} صفحة"), 12f, Color.WHITE).apply {

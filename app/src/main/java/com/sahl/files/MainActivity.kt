@@ -74,7 +74,7 @@ class MainActivity : Activity() {
     private lateinit var transferTitle: TextView
     private lateinit var transferSub: TextView
     private lateinit var transferBar: ProgressBar
-    private lateinit var transferPauseBtn: TextView
+    private lateinit var transferPauseBtn: ImageView
     private lateinit var copyTabAct: View
     private lateinit var moveTabAct: View
     private lateinit var swipe: androidx.swiperefreshlayout.widget.SwipeRefreshLayout
@@ -87,6 +87,7 @@ class MainActivity : Activity() {
     private var dir: File = Fs.root
     private var items: List<File> = emptyList()
     private var searching: String? = null
+    private var viewingRecent = false
     private val sel = LinkedHashSet<File>()
     private var clip: List<File> = emptyList()
     private var clipMove = false
@@ -140,6 +141,11 @@ class MainActivity : Activity() {
         registerReceiver(mediaRx, f, Context.RECEIVER_EXPORTED)
     }
 
+    override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
+        super.onConfigurationChanged(newConfig)
+        SahlUi.onConfigurationChanged(this)
+    }
+
     override fun onPause() {
         super.onPause()
         savePos()
@@ -150,7 +156,7 @@ class MainActivity : Activity() {
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i)
         // remember where to go; onResume (right after this) loads it, so the two never race
-        i.getStringExtra("path")?.let { savePos(); dir = File(it); searching = null; pendingSelect = i.getStringExtra("select") }
+        i.getStringExtra("path")?.let { savePos(); dir = File(it); searching = null; viewingRecent = false; pendingSelect = i.getStringExtra("select") }
     }
 
     override fun onResume() {
@@ -166,7 +172,7 @@ class MainActivity : Activity() {
         }
         renderTransferBanner(TransferService.currentStatus)
         val v = virtual; virtual = null
-        if (v != null) showVirtual("📊 " + v.first, v.second)
+        if (v != null) showVirtual(v.first, v.second)
         else if (searching == null) { val sel0 = pendingSelect; pendingSelect = null; load(dir, keep = true, select = sel0) }
         UpdatePrompt.checkOnStart(this)
     }
@@ -183,11 +189,16 @@ class MainActivity : Activity() {
     // ------------------------------------------------------------------ permission
 
     private fun showPermission() {
+        val iconBadge = FrameLayout(this).apply {
+            background = round(C.CARD, 24, C.LINE)
+            addView(SahlUi.iconView(this@MainActivity, R.drawable.ic_sahl_folder, 48, C.GREEN),
+                FrameLayout.LayoutParams(dp(48), dp(48), Gravity.CENTER))
+        }
         val box = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL; gravity = Gravity.CENTER
             setPadding(dp(28), dp(28), dp(28), dp(28))
-            addView(label("📁", 64f).apply { gravity = Gravity.CENTER }, lp())
-            addView(label(t("Sahl Files", "سهل للملفات"), 26f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp().margins(this@MainActivity, tp = 12))
+            addView(iconBadge, LinearLayout.LayoutParams(dp(88), dp(88)))
+            addView(label(t("Sahl Files", "سهل للملفات"), 26f, C.TEXT, true).apply { gravity = Gravity.CENTER }, lp().margins(this@MainActivity, tp = 16))
             addView(label(t("To show and manage your files, allow “All files access” for Sahl Files.\nNothing leaves your phone unless you send it.",
                 "لعرض ملفاتك وإدارتها، اسمح بـ «الوصول إلى جميع الملفات» لتطبيق سهل للملفات.\nلا يخرج شيء من هاتفك إلا إذا أرسلته أنت."), 15f, C.SUB)
                 .apply { gravity = Gravity.CENTER }, lp().margins(this@MainActivity, tp = 10, b = 22))
@@ -224,16 +235,24 @@ class MainActivity : Activity() {
         transferTitle = label("", 13f, C.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         transferSub = label("", 11f, C.SUB).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.END }
         transferBar = ProgressBar(this, null, android.R.attr.progressBarStyleHorizontal).apply { max = 100 }
-        transferPauseBtn = TextView(this).apply {
-            text = "⏸"; textSize = 15f; setTextColor(C.TEXT); setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = ripple(null); setOnClickListener { TransferService.togglePause(this@MainActivity) }
+        transferPauseBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_sahl_pause); setColorFilter(C.TEXT)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val p = dp(8); setPadding(p, p, p, p)
+            background = ripple(null)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { TransferService.togglePause(this@MainActivity) }
         }
-        val transferCancelBtn = TextView(this).apply {
-            text = "✕"; textSize = 15f; setTextColor(C.RED); setPadding(dp(8), dp(4), dp(8), dp(4))
-            background = ripple(null); setOnClickListener { TransferService.cancelCurrent(this@MainActivity) }
+        val transferCancelBtn = ImageView(this).apply {
+            setImageResource(R.drawable.ic_sahl_close); setColorFilter(C.RED)
+            scaleType = ImageView.ScaleType.CENTER_INSIDE
+            val p = dp(8); setPadding(p, p, p, p)
+            background = ripple(null)
+            layoutParams = LinearLayout.LayoutParams(dp(36), dp(36))
+            setOnClickListener { TransferService.cancelCurrent(this@MainActivity) }
         }
         transferBanner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; background = round(C.CARD, 14); setPadding(dp(12), dp(8), dp(12), dp(8))
+            orientation = LinearLayout.VERTICAL; background = round(C.CARD, 14, C.LINE); setPadding(dp(12), dp(8), dp(12), dp(8))
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 addView(LinearLayout(this@MainActivity).apply {
@@ -260,10 +279,10 @@ class MainActivity : Activity() {
         pasteTv = label("", 14f, C.TEXT)
         pasteBar = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            background = round(C.SEL, 14); setPadding(dp(14), dp(6), dp(8), dp(6))
+            background = round(C.SEL, 14, C.LINE); setPadding(dp(14), dp(6), dp(8), dp(6))
             addView(pasteTv, lp(0, WRAP_CONTENT, 1f))
             addView(button(t("Paste here", "لصق هنا")) { paste() })
-            addView(iconBtn("✕") { clip = emptyList(); refreshBars() })
+            addView(iconResBtn(R.drawable.ic_sahl_close, C.TEXT) { clip = emptyList(); refreshBars() })
         }
         rootView.addView(pasteBar, lp().margins(this, 12, 2, 12, 4))
 
@@ -299,12 +318,11 @@ class MainActivity : Activity() {
             addView(label(name, 11f, C.SUB).apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
             setOnClickListener { run() }
         }.also { acts.addView(it) }
-        val goldSel = 0xFFF5C84C.toInt()
         act(R.drawable.ic_sahl_check_all, t("All", "الكل"), C.GREEN) { sel.addAll(items); refreshBars(); adapter.notifyDataSetChanged() }
         act(R.drawable.ic_sahl_copy, t("Copy", "نسخ")) { setClip(false) }
         act(R.drawable.ic_sahl_move, t("Move", "نقل")) { setClip(true) }
-        copyTabAct = act(R.drawable.ic_sahl_copy, t("Copy→Tab", "نسخ←تبويب"), C.GREEN) { transferToOtherTab(false) }
-        moveTabAct = act(R.drawable.ic_sahl_move, t("Move→Tab", "نقل←تبويب"), C.GREEN) { transferToOtherTab(true) }
+        copyTabAct = act(R.drawable.ic_sahl_copy, t("Copy to tab", "نسخ لتبويب"), C.GREEN) { transferToOtherTab(false) }
+        moveTabAct = act(R.drawable.ic_sahl_move, t("Move to tab", "نقل لتبويب"), C.GREEN) { transferToOtherTab(true) }
         act(R.drawable.ic_sahl_edit, t("Rename", "تسمية")) { rename() }
         act(R.drawable.ic_sahl_bin, t("Delete", "حذف")) { delete() }
         act(R.drawable.ic_sahl_share, t("Share", "مشاركة")) { Fs.share(this, sel.toList()) }
@@ -313,12 +331,12 @@ class MainActivity : Activity() {
             if (f == null) toast(t("Select one file", "حدّد ملفًا واحدًا")) else { sel.clear(); refreshBars(); adapter.notifyDataSetChanged(); Fs.open(this, f) }
         }
         act(R.drawable.ic_sahl_zip, t("Zip", "ضغط")) { zipSelected() }
-        act(R.drawable.ic_sahl_star, t("Favourite", "مفضلة"), goldSel) { toggleFav() }
+        act(R.drawable.ic_sahl_star, t("Favourite", "مفضلة"), C.GOLD) { toggleFav() }
         act(R.drawable.ic_sahl_send, t("Send", "إرسال"), C.GREEN) { sendWifi() }
-        act(R.drawable.ic_sahl_vault, t("Vault", "الخزنة"), goldSel) { toVault() }
+        act(R.drawable.ic_sahl_vault, t("Vault", "الخزنة"), C.GOLD) { toVault() }
         act(R.drawable.ic_sahl_info, t("Details", "تفاصيل"), C.SUB) { details() }
         selBar = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; background = round(C.CARD, 18)
+            orientation = LinearLayout.VERTICAL; background = round(C.CARD, 18, C.LINE)
             addView(LinearLayout(this@MainActivity).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                 addView(selCount, lp(0, WRAP_CONTENT, 1f))
@@ -330,7 +348,7 @@ class MainActivity : Activity() {
 
         // bottom: the premium tools
         val nav = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL; background = round(C.CARD, 22)
+            orientation = LinearLayout.HORIZONTAL; background = round(C.CARD, 22, C.LINE)
             setPadding(dp(4), dp(4), dp(4), dp(4))
         }
         fun navItem(iconRes: Int, name: String, tint: Int = C.TEXT, run: () -> Unit) = nav.addView(LinearLayout(this).apply {
@@ -343,10 +361,9 @@ class MainActivity : Activity() {
             addView(label(name, 11f, C.SUB).apply { gravity = Gravity.CENTER; setPadding(0, dp(3), 0, 0) })
             setOnClickListener { run() }
         }, lp(0, WRAP_CONTENT, 1f))
-        val gold = 0xFFF5C84C.toInt()
         navItem(R.drawable.ic_sahl_add, t("New", "جديد"), C.GREEN) { addMenu() }
         navItem(R.drawable.ic_sahl_cleaner, t("Cleaner", "التنظيف"), C.TEXT) { startActivity(Intent(this, CleanerActivity::class.java)) }
-        navItem(R.drawable.ic_sahl_vault, t("Vault", "الخزنة"), gold) { startActivity(Intent(this, VaultActivity::class.java)) }
+        navItem(R.drawable.ic_sahl_vault, t("Vault", "الخزنة"), C.GOLD) { startActivity(Intent(this, VaultActivity::class.java)) }
         navItem(R.drawable.ic_sahl_share, t("Share", "المشاركة"), C.TEXT) { startActivity(Intent(this, ShareActivity::class.java)) }
         navItem(R.drawable.ic_sahl_bin, t("Bin", "المحذوفات"), C.SUB) { recycleBin() }
         rootView.addView(nav, lp().margins(this, 10, 0, 10, 10))
@@ -359,11 +376,11 @@ class MainActivity : Activity() {
     private fun chip(iconRes: Int, text: String, tint: Int = C.GREEN, run: () -> Unit) = LinearLayout(this).apply {
         orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
         setPadding(dp(12), dp(7), dp(14), dp(7))
-        background = ripple(round(C.CARD, 18))
+        background = ripple(round(C.CARD, 18, C.LINE))
         addView(ImageView(this@MainActivity).apply {
             setImageResource(iconRes); setColorFilter(tint)
             scaleType = ImageView.ScaleType.CENTER_INSIDE
-        }, LinearLayout.LayoutParams(dp(16), dp(16)).margins(this@MainActivity, r = 6))
+        }, LinearLayout.LayoutParams(dp(16), dp(16)).apply { marginEnd = dp(6) })
         addView(label(text, 13f, C.TEXT))
         setOnClickListener { run() }
     }
@@ -375,14 +392,13 @@ class MainActivity : Activity() {
             places.addView(chip(iconRes, name, tint) { load(f) }, lp(WRAP_CONTENT).margins(this, r = 8))
         }
         val r = Fs.root
-        val gold = 0xFFF5C84C.toInt()
         add(R.drawable.ic_sahl_phone, t("Phone", "الهاتف"), r)
         places.addView(chip(R.drawable.ic_sahl_recent, t("Recent", "الأخيرة")) { showRecent() }, lp(WRAP_CONTENT).margins(this, r = 8))
         for (p in favs.sorted()) {
             val f = File(p); if (!f.exists()) continue
-            places.addView(chip(R.drawable.ic_sahl_star, f.name, gold) { if (f.isDirectory) load(f) else openFile(f) }.apply {
+            places.addView(chip(R.drawable.ic_sahl_star, f.name, C.GOLD) { if (f.isDirectory) load(f) else openFile(f) }.apply {
                 setOnLongClickListener {
-                    confirm(t("Remove from favourites?", "إزالة من المفضلة؟"), f.name, t("Remove", "إزالة")) { favs = favs - p; buildPlaces() }; true
+                    confirm(t("Remove from favourites?", "إزالة من المفضلة؟"), f.name, t("Remove", "إزالة"), destructive = true) { favs = favs - p; buildPlaces() }; true
                 }
             }, lp(WRAP_CONTENT).margins(this, r = 8))
         }
@@ -412,29 +428,33 @@ class MainActivity : Activity() {
             val on = idx == activeTab
             val pill = LinearLayout(this).apply {
                 orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-                background = ripple(round(if (on) C.GREEN else C.CARD, 16))
-                setPadding(dp(12), dp(5), dp(if (tabs.size > 1) 6 else 12), dp(5))
+                background = ripple(round(if (on) C.GREEN else C.CARD, 16, if (on) 0 else C.LINE))
+                setPaddingRelative(dp(12), dp(5), dp(if (tabs.size > 1) 6 else 12), dp(5))
                 addView(label(tab.title, 12f, if (on) Color.WHITE else C.TEXT, on).apply {
                     maxLines = 1; ellipsize = TextUtils.TruncateAt.END
                 })
                 if (tabs.size > 1) {
-                    addView(TextView(this@MainActivity).apply {
-                        text = "✕"; textSize = 11f; setTextColor(if (on) Color.WHITE else C.SUB)
-                        setPadding(dp(8), dp(2), dp(4), dp(2))
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(R.drawable.ic_sahl_close)
+                        setColorFilter(if (on) Color.WHITE else C.SUB)
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        setPaddingRelative(dp(6), dp(2), dp(2), dp(2))
                         setOnClickListener { closeTab(idx) }
-                    })
+                    }, LinearLayout.LayoutParams(dp(22), dp(20)))
                 }
                 setOnClickListener { if (!on) switchTab(idx) }
             }
             tabBar.addView(pill, lp(WRAP_CONTENT).margins(this, r = 6))
         }
         if (tabs.size < 4) {
-            tabBar.addView(TextView(this).apply {
-                text = "＋"; textSize = 14f; setTextColor(C.GREEN); gravity = Gravity.CENTER
-                background = ripple(round(C.CARD, 16))
-                setPadding(dp(12), dp(4), dp(12), dp(4))
+            tabBar.addView(ImageView(this).apply {
+                setImageResource(R.drawable.ic_sahl_add)
+                setColorFilter(C.GREEN)
+                scaleType = ImageView.ScaleType.CENTER_INSIDE
+                background = ripple(round(C.CARD, 16, C.LINE))
+                setPadding(dp(10), dp(5), dp(10), dp(5))
                 setOnClickListener { openInNewTab(Fs.root) }
-            })
+            }, LinearLayout.LayoutParams(dp(36), dp(28)))
         }
     }
 
@@ -487,25 +507,27 @@ class MainActivity : Activity() {
             val usedPct = ((total - free) * 100 / total).toInt().coerceIn(0, 100)
             val card = LinearLayout(this).apply {
                 orientation = LinearLayout.VERTICAL
-                background = ripple(round(C.CARD, 14))
+                background = ripple(round(C.CARD, 14, C.LINE))
                 setPadding(dp(12), dp(8), dp(12), dp(8))
                 addView(LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                     addView(ImageView(this@MainActivity).apply {
                         setImageResource(R.drawable.ic_sahl_sd); setColorFilter(C.GOLD)
-                    }, LinearLayout.LayoutParams(dp(18), dp(18)).margins(this@MainActivity, r = 6))
+                    }, LinearLayout.LayoutParams(dp(18), dp(18)).apply { marginEnd = dp(6) })
                     addView(label(v.getDescription(this@MainActivity), 13f, C.TEXT, true).apply {
                         maxLines = 1; ellipsize = TextUtils.TruncateAt.END
                     }, lp(0, WRAP_CONTENT, 1f))
-                    addView(TextView(this@MainActivity).apply {
-                        text = "⏏"; textSize = 15f; setTextColor(C.SUB); setPadding(dp(8), 0, 0, 0)
+                    addView(ImageView(this@MainActivity).apply {
+                        setImageResource(R.drawable.ic_sahl_eject); setColorFilter(C.SUB)
+                        scaleType = ImageView.ScaleType.CENTER_INSIDE
+                        setPaddingRelative(dp(8), dp(2), dp(2), dp(2))
                         setOnClickListener {
                             try { startActivity(Intent(Settings.ACTION_MEMORY_CARD_SETTINGS)) }
                             catch (_: Exception) {
                                 try { startActivity(Intent(Settings.ACTION_INTERNAL_STORAGE_SETTINGS)) } catch (_: Exception) {}
                             }
                         }
-                    })
+                    }, LinearLayout.LayoutParams(dp(26), dp(22)))
                 })
                 if (st != null) {
                     addView(label(t("${free.human()} free of ${total.human()}", "متاح ${free.human()} من ${total.human()}"), 11f, C.SUB)
@@ -532,10 +554,10 @@ class MainActivity : Activity() {
         val pct = if (st.total > 0) (st.done * 100 / st.total).toInt().coerceIn(0, 100) else 0
         transferBar.progress = pct
         val speedStr = if (st.paused) t("Paused", "متوقف مؤقتًا")
-                       else if (st.speedBps > 0) "${st.speedBps.human()}/s · ETA ${TransferService.formatEta(st.etaSec)}"
+                       else if (st.speedBps > 0) TransferService.formatSpeedEta(st.speedBps, st.etaSec)
                        else "${st.done.human()} / ${st.total.human()}"
         transferSub.text = (if (st.fileName.isNotEmpty()) "${st.fileName} · " else "") + "$pct% · $speedStr"
-        transferPauseBtn.text = if (st.paused) "▶" else "⏸"
+        transferPauseBtn.setImageResource(if (st.paused) R.drawable.ic_sahl_play else R.drawable.ic_sahl_pause)
     }
 
     // ------------------------------------------------------------------ listing
@@ -566,6 +588,7 @@ class MainActivity : Activity() {
     private fun load(d: File, keep: Boolean = false, select: String? = null) {
         if (!keep) savePos()
         searching = null
+        viewingRecent = false
         val target = if (d.isDirectory) d else Fs.root
         val gen = loadGen.incrementAndGet()
         ioPool.execute {
@@ -586,7 +609,7 @@ class MainActivity : Activity() {
                 if (!keep) sel.clear()
                 adapter.notifyDataSetChanged()
                 val rel = target.absolutePath.removePrefix(Fs.root.absolutePath).trim('/')
-                pathTv.text = (listOf(t("Phone", "الهاتف")) + rel.split('/').filter { it.isNotEmpty() }).joinToString("  ›  ")
+                pathTv.text = (listOf(t("Phone", "الهاتف")) + rel.split('/').filter { it.isNotEmpty() }).joinToString(" / ")
                 empty.text = t("This folder is empty", "هذا المجلد فارغ")
                 empty.gone(items.isNotEmpty())
                 storage()
@@ -604,31 +627,33 @@ class MainActivity : Activity() {
         }
     }
 
-    /** Reloads what is on screen (pull down, or the ↻ button). */
+    /** Reloads what is on screen (pull down, or the refresh button). */
     private fun refresh() {
         val s = searching
         when {
             s == null -> { dirSizes.keys.removeAll { it.startsWith(dir.absolutePath) }; buildPlaces(); buildStorageCards(); load(dir, keep = true) }
-            s.startsWith("🕘") -> { showRecent(); swipe.isRefreshing = false }
+            viewingRecent -> { showRecent(); swipe.isRefreshing = false }
             else -> { items = items.filter { it.exists() }; adapter.notifyDataSetChanged(); swipe.isRefreshing = false }
         }
     }
 
-    // ------------------------------------------------------------------ ＋ new
+    // ------------------------------------------------------------------ new
 
     private fun addMenu() {
         if (searching != null) { toast(t("Open a folder first", "افتح مجلدًا أولًا")); return }
-        dialog().setTitle(t("Add to this folder", "إضافة إلى هذا المجلد")).setItems(arrayOf(
-            t("📁  New folder", "📁  مجلد جديد"),
-            t("📝  New text file", "📝  ملف نصي جديد"),
-            t("📥  Add files from another app…", "📥  إضافة ملفات من تطبيق آخر…"))) { _, w ->
-            when (w) {
-                0 -> newFolder()
-                1 -> newTextFile()
-                2 -> startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
+        SahlUi.sahlActionSheet(
+            a = this,
+            title = t("Add to this folder", "إضافة إلى هذا المجلد"),
+            actions = listOf(
+                SahlUi.SheetAction(t("New folder", "مجلد جديد"), R.drawable.ic_sahl_folder, tint = C.GREEN) { newFolder() },
+                SahlUi.SheetAction(t("New text file", "ملف نصي جديد"), R.drawable.ic_sahl_edit, tint = C.TEXT) { newTextFile() },
+                SahlUi.SheetAction(t("Add files from another app…", "إضافة ملفات من تطبيق آخر…"), R.drawable.ic_sahl_import, tint = C.GOLD) {
+                    startActivityForResult(Intent(Intent.ACTION_OPEN_DOCUMENT).addCategory(Intent.CATEGORY_OPENABLE).setType("*/*")
                         .putExtra(Intent.EXTRA_ALLOW_MULTIPLE, true), 11)
-            }
-        }.show()
+                }
+            ),
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 
     private fun newTextFile() = ask(t("File name", "اسم الملف"), t("Note", "ملاحظة")) { n ->
@@ -665,7 +690,7 @@ class MainActivity : Activity() {
             if (added.isNotEmpty()) Fs.notifyMediaChanged(this, added)
             main.post {
                 d.dismiss()
-                toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Added ${uris.size} files ✓", "تمت إضافة ${uris.size} ملف ✓"))
+                toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Added ${uris.size} files", "تمت إضافة ${uris.size} ملف"))
                 load(to, keep = true, select = last?.absolutePath)
             }
         }.start()
@@ -687,8 +712,9 @@ class MainActivity : Activity() {
         }.start()
     }
 
-    private fun showVirtual(title: String, files: List<File>) {
+    private fun showVirtual(title: String, files: List<File>, isRecent: Boolean = false) {
         sizeJob++
+        viewingRecent = isRecent
         searching = title; items = files; sel.clear()
         adapter.notifyDataSetChanged(); refreshBars()
         pathTv.text = title
@@ -698,7 +724,7 @@ class MainActivity : Activity() {
 
     private fun showRecent() {
         val l = (prefs.getString("recent", "") ?: "").split('\n').filter { it.isNotEmpty() }.map { File(it) }.filter { it.exists() }
-        showVirtual(t("🕘 Recent files", "🕘 الملفات الأخيرة"), l)
+        showVirtual(t("Recent files", "الملفات الأخيرة"), l, isRecent = true)
     }
 
     private fun openFile(f: File) {
@@ -715,7 +741,7 @@ class MainActivity : Activity() {
         val ps = sel.map { it.absolutePath }.toSet()
         val cur = favs
         favs = if (ps.all { it in cur }) cur - ps else cur + ps
-        toast(if (ps.all { it in favs }) t("Added to favourites ★", "أُضيفت إلى المفضلة ★") else t("Removed from favourites", "أُزيلت من المفضلة"))
+        toast(if (ps.all { it in favs }) t("Added to favourites", "أُضيفت إلى المفضلة") else t("Removed from favourites", "أُزيلت من المفضلة"))
         sel.clear(); refreshBars(); adapter.notifyDataSetChanged(); buildPlaces()
     }
 
@@ -724,26 +750,28 @@ class MainActivity : Activity() {
     private fun zipSelected() {
         val src = sel.toList()
         val base = if (src.size == 1) src[0].nameWithoutExtension.ifEmpty { src[0].name } else t("Archive", "ملفات")
-        val nameEt = EditText(this).apply { setText(base); setSelection(base.length); hint = t("Archive name", "اسم الأرشيف") }
-        val passEt = EditText(this).apply {
-            hint = t("Password (optional, AES-256)", "كلمة مرور (اختياري، AES-256)")
-            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_VARIATION_PASSWORD
-        }
+        val nameEt = SahlUi.sahlInput(this, hint = t("Archive name", "اسم الأرشيف"), initial = base)
+        val passEt = SahlUi.sahlInput(this, hint = t("Password (optional, AES-256)", "كلمة مرور (اختياري، AES-256)"), password = true)
         val box = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(8), dp(20), 0)
+            orientation = LinearLayout.VERTICAL
             addView(nameEt, lp())
-            addView(passEt, lp().margins(this@MainActivity, tp = 8))
+            addView(passEt, lp().margins(this@MainActivity, tp = 10))
         }
-        dialog().setTitle(t("Create ZIP", "إنشاء ملف مضغوط")).setView(box)
-            .setPositiveButton(t("Create", "إنشاء")) { _, _ ->
+        SahlUi.sahlDialog(
+            a = this,
+            title = t("Create ZIP", "إنشاء ملف مضغوط"),
+            content = box,
+            positiveText = t("Create", "إنشاء"),
+            onPositive = {
                 val n = nameEt.text.toString().trim().ifEmpty { base }
                 val pwd = passEt.text.toString().ifEmpty { null }
                 val target = Fs.freeName(dir, Fs.cleanName(n).removeSuffix(".zip") + ".zip")
                 sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
                 TransferService.enqueueCompress(this, src, target, pwd)
                 toast(t("Compressing in background…", "جارٍ الضغط في الخلفية…"))
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
+            },
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 
     private fun storage() {
@@ -813,13 +841,19 @@ class MainActivity : Activity() {
             sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
             startTransferWithConflicts(src, dst, move)
         } else {
-            val labels = others.map { tabs[it].title }.toTypedArray()
-            dialog().setTitle(if (move) t("Move to tab", "نقل إلى تبويب") else t("Copy to tab", "نسخ إلى تبويب"))
-                .setItems(labels) { _, w ->
-                    val dst = tabs[others[w]].dir
+            val actions = others.map { tabIdx ->
+                SahlUi.SheetAction(tabs[tabIdx].title, R.drawable.ic_sahl_folder, tint = C.GREEN) {
+                    val dst = tabs[tabIdx].dir
                     sel.clear(); refreshBars(); adapter.notifyDataSetChanged()
                     startTransferWithConflicts(src, dst, move)
-                }.setNegativeButton(t("Cancel", "إلغاء"), null).show()
+                }
+            }
+            SahlUi.sahlActionSheet(
+                a = this,
+                title = if (move) t("Move to tab", "نقل إلى تبويب") else t("Copy to tab", "نسخ إلى تبويب"),
+                actions = actions,
+                negativeText = t("Cancel", "إلغاء")
+            )
         }
     }
 
@@ -836,16 +870,17 @@ class MainActivity : Activity() {
                 return
             }
             val item = conflicts[idx]
-            val applyAll = CheckBox(this).apply {
-                text = t("Apply to all (${conflicts.size - idx} remaining)", "تطبيق على الكل (${conflicts.size - idx} متبقٍ)")
-                setTextColor(C.TEXT)
-            }
+            val applyAll = SahlUi.SahlToggleRow(
+                this,
+                t("Apply to all (${conflicts.size - idx} remaining)", "تطبيق على الكل (${conflicts.size - idx} متبقٍ)"),
+                false
+            )
             val msgTv = label(
                 t("“${item.name}” already exists in ${dstDir.name}.", "«${item.name}» موجود بالفعل في ${dstDir.name}."),
                 14f, C.TEXT
             ).apply { setPadding(0, 0, 0, dp(8)) }
             val box = LinearLayout(this).apply {
-                orientation = LinearLayout.VERTICAL; setPadding(dp(20), dp(10), dp(20), 0)
+                orientation = LinearLayout.VERTICAL
                 addView(msgTv)
                 if (conflicts.size - idx > 1) addView(applyAll)
             }
@@ -857,11 +892,18 @@ class MainActivity : Activity() {
                     askAt(idx + 1)
                 }
             }
-            dialog().setTitle(t("File conflict", "تعارض ملفات")).setView(box).setCancelable(false)
-                .setPositiveButton(t("Overwrite", "استبدال")) { _, _ -> choose(ConflictAction.OVERWRITE) }
-                .setNeutralButton(t("Keep both", "الاحتفاظ بالاثنين")) { _, _ -> choose(ConflictAction.KEEP_BOTH) }
-                .setNegativeButton(t("Skip", "تخطي")) { _, _ -> choose(ConflictAction.SKIP) }
-                .show()
+            SahlUi.sahlDialog(
+                a = this,
+                title = t("File conflict", "تعارض ملفات"),
+                content = box,
+                positiveText = t("Overwrite", "استبدال"),
+                onPositive = { choose(ConflictAction.OVERWRITE) },
+                neutralText = t("Keep both", "الاحتفاظ بالاثنين"),
+                onNeutral = { choose(ConflictAction.KEEP_BOTH) },
+                negativeText = t("Skip", "تخطي"),
+                onNegative = { choose(ConflictAction.SKIP) },
+                cancelable = false
+            )
         }
         askAt(0)
     }
@@ -886,13 +928,18 @@ class MainActivity : Activity() {
 
     private fun delete() {
         val list = sel.toList()
-        dialog().setTitle(t("Delete ${list.size} items?", "حذف ${list.size} عنصر؟"))
-            .setMessage(t("They go to the Recycle bin for 30 days.", "ستنتقل إلى المحذوفات لمدة 30 يومًا."))
-            .setPositiveButton(t("Recycle bin", "إلى المحذوفات")) { _, _ -> removeAll(list, true) }
-            .setNeutralButton(t("Delete forever", "حذف نهائي")) { _, _ ->
-                confirm(t("Delete forever?", "حذف نهائي؟"), t("This cannot be undone.", "لا يمكن التراجع عن هذا."), t("Delete", "حذف")) { removeAll(list, false) }
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
+        SahlUi.sahlDialog(
+            a = this,
+            title = t("Delete ${list.size} items?", "حذف ${list.size} عنصر؟"),
+            message = t("They go to the Recycle bin for 30 days.", "ستنتقل إلى المحذوفات لمدة 30 يومًا."),
+            positiveText = t("Recycle bin", "إلى المحذوفات"),
+            onPositive = { removeAll(list, true) },
+            neutralText = t("Delete forever", "حذف نهائي"),
+            onNeutral = {
+                confirm(t("Delete forever?", "حذف نهائي؟"), t("This cannot be undone.", "لا يمكن التراجع عن هذا."), t("Delete", "حذف"), destructive = true) { removeAll(list, false) }
+            },
+            negativeText = t("Cancel", "إلغاء")
+        )
     }
 
     private fun removeAll(list: List<File>, toBin: Boolean) {
@@ -908,7 +955,7 @@ class MainActivity : Activity() {
             if (removed.isNotEmpty()) Fs.notifyMediaChanged(this, removed)
             main.post {
                 d.dismiss()
-                toast(if (bad > 0) t("$bad items could not be deleted", "تعذّر حذف $bad عنصر") else t("Done ✓", "تم ✓"))
+                toast(if (bad > 0) t("$bad items could not be deleted", "تعذّر حذف $bad عنصر") else t("Done", "تم"))
                 load(dir, keep = true)
             }
         }.start()
@@ -943,7 +990,15 @@ class MainActivity : Activity() {
                     t("Modified", "آخر تعديل") + ": ${df.format(Date(f.lastModified()))}"
             } else t("${fs.size} items · $count files\nTotal ${size.human()}", "${fs.size} عنصر · $count ملف\nالمجموع ${size.human()}")
             set("", -1)
-            main.post { d.dismiss(); dialog().setTitle(if (fs.size == 1) fs[0].name else t("Details", "التفاصيل")).setMessage(msg).setPositiveButton(t("OK", "موافق"), null).show() }
+            main.post {
+                d.dismiss()
+                SahlUi.sahlDialog(
+                    a = this,
+                    title = if (fs.size == 1) fs[0].name else t("Details", "التفاصيل"),
+                    message = msg,
+                    positiveText = t("OK", "موافق")
+                )
+            }
         }.start()
     }
 
@@ -967,33 +1022,48 @@ class MainActivity : Activity() {
             main.post {
                 try { d.dismiss() } catch (_: Exception) {}
                 if (isFinishing || loadGen.get() != gen) return@post
-                showVirtual(t("🔍 “$q” · ${res.size} results", "🔍 «$q» · ${res.size} نتيجة"), sortedRes)
+                showVirtual(t("Search: “$q” · ${res.size} results", "بحث: «$q» · ${res.size} نتيجة"), sortedRes)
             }
         }
     }
 
     private fun menu() {
         val sorts = arrayOf(t("Name", "الاسم"), t("Newest", "الأحدث"), t("Largest", "الأكبر"), t("Type", "النوع"))
-        val opts = arrayOf(
-            t("Sort: ", "الترتيب: ") + sorts[sort],
-            if (showHidden) t("Hide hidden files", "إخفاء الملفات المخفية") else t("Show hidden files", "إظهار الملفات المخفية"),
-            t("Storage map", "خريطة المساحة"),
-            if (showSizes) t("Hide folder sizes", "إخفاء أحجام المجلدات") else t("Show folder sizes", "إظهار أحجام المجلدات"),
-            t("Check for updates", "البحث عن تحديث"),
-            t("About", "حول التطبيق"))
-        dialog().setItems(opts) { _, w ->
-            when (w) {
-                0 -> dialog().setTitle(t("Sort by", "ترتيب حسب")).setSingleChoiceItems(sorts, sort) { dd, s -> sort = s; dd.dismiss(); load(dir, keep = true) }.show()
-                1 -> { showHidden = !showHidden; load(dir, keep = true) }
-                2 -> startActivity(Intent(this, StorageActivity::class.java))
-                3 -> { showSizes = !showSizes; if (!showSizes) dirSizes.clear(); load(dir, keep = true) }
-                4 -> UpdatePrompt.checkNow(this)
-                5 -> dialog().setTitle(t("Sahl Files", "سهل للملفات"))
-                    .setMessage("v${BuildConfig.VERSION_NAME}\n\n" + t("File manager, cleaner, private vault and Wi-Fi sharing (works with LocalSend).\nPart of the Sahl apps family.",
-                        "مدير ملفات ومنظّف وخزنة خاصة ومشاركة عبر الواي فاي (يعمل مع LocalSend).\nمن عائلة تطبيقات سهل."))
-                    .setPositiveButton(t("OK", "موافق"), null).show()
-            }
-        }.show()
+        SahlUi.sahlActionSheet(
+            a = this,
+            title = t("Options", "الخيارات"),
+            actions = listOf(
+                SahlUi.SheetAction(t("Sort: ", "الترتيب: ") + sorts[sort], R.drawable.ic_sahl_rules, tint = C.GREEN) {
+                    SahlUi.sahlChoiceSheet(this, t("Sort by", "ترتيب حسب"), sorts, sort) { s ->
+                        sort = s; load(dir, keep = true)
+                    }
+                },
+                SahlUi.SheetAction(
+                    if (showHidden) t("Hide hidden files", "إخفاء الملفات المخفية") else t("Show hidden files", "إظهار الملفات المخفية"),
+                    R.drawable.ic_sahl_folder
+                ) { showHidden = !showHidden; load(dir, keep = true) },
+                SahlUi.SheetAction(t("Storage map", "خريطة المساحة"), R.drawable.ic_sahl_storage, tint = C.GOLD) {
+                    startActivity(Intent(this, StorageActivity::class.java))
+                },
+                SahlUi.SheetAction(
+                    if (showSizes) t("Hide folder sizes", "إخفاء أحجام المجلدات") else t("Show folder sizes", "إظهار أحجام المجلدات"),
+                    R.drawable.ic_sahl_info
+                ) { showSizes = !showSizes; if (!showSizes) dirSizes.clear(); load(dir, keep = true) },
+                SahlUi.SheetAction(t("Check for updates", "البحث عن تحديث"), R.drawable.ic_sahl_refresh) {
+                    UpdatePrompt.checkNow(this)
+                },
+                SahlUi.SheetAction(t("About", "حول التطبيق"), R.drawable.ic_sahl_info, tint = C.SUB) {
+                    SahlUi.sahlDialog(
+                        a = this,
+                        title = t("Sahl Files", "سهل للملفات"),
+                        message = "v${BuildConfig.VERSION_NAME}\n\n" + t("File manager, cleaner, private vault and Wi-Fi sharing (works with LocalSend).\nPart of the Sahl apps family.",
+                            "مدير ملفات ومنظّف وخزنة خاصة ومشاركة عبر الواي فاي (يعمل مع LocalSend).\nمن عائلة تطبيقات سهل."),
+                        positiveText = t("OK", "موافق")
+                    )
+                }
+            ),
+            negativeText = t("Close", "إغلاق")
+        )
     }
 
     private fun recycleBin() {
@@ -1004,39 +1074,55 @@ class MainActivity : Activity() {
             main.post {
                 d.dismiss()
                 if (its.isEmpty()) { toast(t("The Recycle bin is empty", "سلة المحذوفات فارغة")); return@post }
-                val names = its.map { "${Fs.icon(it.file)}  ${it.file.name.substringAfter('_')}\n     ${it.from.removePrefix(Fs.root.absolutePath).substringBeforeLast('/')}" }.toTypedArray()
-                dialog().setTitle(t("Recycle bin · ${total.human()}", "المحذوفات · ${total.human()}"))
-                    .setItems(names) { _, i ->
-                        val it = its[i]
-                        dialog().setTitle(it.file.name.substringAfter('_'))
-                            .setPositiveButton(t("Restore", "استعادة")) { _, _ ->
+                val actions = its.map { item ->
+                    SahlUi.SheetAction(
+                        title = item.file.name.substringAfter('_'),
+                        iconRes = Fs.iconRes(item.file),
+                        subtitle = item.from.removePrefix(Fs.root.absolutePath).substringBeforeLast('/'),
+                        tint = if (item.file.isDirectory) C.GREEN else C.TEXT
+                    ) {
+                        SahlUi.sahlDialog(
+                            a = this,
+                            title = item.file.name.substringAfter('_'),
+                            message = item.from.removePrefix(Fs.root.absolutePath),
+                            positiveText = t("Restore", "استعادة"),
+                            onPositive = {
                                 val (rd, _) = progress(t("Restoring", "جارٍ الاستعادة"))
                                 Thread {
-                                    val ok = Trash.restore(it)
-                                    if (ok) Fs.notifyMediaChanged(this, listOf(File(it.from)))
+                                    val ok = Trash.restore(item)
+                                    if (ok) Fs.notifyMediaChanged(this, listOf(File(item.from)))
                                     main.post {
                                         rd.dismiss()
-                                        toast(if (ok) t("Restored ✓", "تمت الاستعادة ✓") else t("Could not restore", "تعذّرت الاستعادة"))
+                                        toast(if (ok) t("Restored", "تمت الاستعادة") else t("Could not restore", "تعذّرت الاستعادة"))
                                         load(dir, keep = true)
                                     }
                                 }.start()
-                            }
-                            .setNeutralButton(t("Delete forever", "حذف نهائي")) { _, _ -> Thread { Trash.purge(it) }.start() }
-                            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
+                            },
+                            neutralText = t("Delete forever", "حذف نهائي"),
+                            onNeutral = { Thread { Trash.purge(item) }.start() },
+                            negativeText = t("Cancel", "إلغاء")
+                        )
                     }
-                    .setNeutralButton(t("Empty bin", "إفراغ")) { _, _ ->
-                        confirm(t("Empty the Recycle bin?", "إفراغ المحذوفات؟"), t("Frees ${total.human()}. This cannot be undone.", "سيُحرّر ${total.human()}. لا يمكن التراجع."), t("Empty", "إفراغ")) {
-                            Thread { Trash.emptyAll(); main.post { toast(t("Emptied ✓", "تم الإفراغ ✓")) } }.start()
+                }
+                SahlUi.sahlActionSheet(
+                    a = this,
+                    title = t("Recycle bin · ${total.human()}", "المحذوفات · ${total.human()}"),
+                    actions = actions,
+                    neutralText = t("Empty bin", "إفراغ"),
+                    onNeutral = {
+                        confirm(t("Empty the Recycle bin?", "إفراغ المحذوفات؟"), t("Frees ${total.human()}. This cannot be undone.", "سيُحرّر ${total.human()}. لا يمكن التراجع."), t("Empty", "إفراغ"), destructive = true) {
+                            Thread { Trash.emptyAll(); main.post { toast(t("Emptied", "تم الإفراغ")) } }.start()
                         }
-                    }
-                    .setNegativeButton(t("Close", "إغلاق"), null).show()
+                    },
+                    negativeText = t("Close", "إغلاق")
+                )
             }
         }.start()
     }
 
     // ------------------------------------------------------------------ rows
 
-    private class Holder(val ic: ImageView, val img: ImageView, val name: TextView, val sub: TextView, val check: TextView)
+    private class Holder(val ic: ImageView, val img: ImageView, val star: ImageView, val name: TextView, val sub: TextView, val check: ImageView)
 
     private inner class Adapter : BaseAdapter() {
         private val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
@@ -1056,31 +1142,37 @@ class MainActivity : Activity() {
             } else {
                 val ic = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_INSIDE }
                 val img = ImageView(this@MainActivity).apply { scaleType = ImageView.ScaleType.CENTER_CROP; clipToOutline = true; background = round(C.CARD, 12) }
+                val star = SahlUi.iconView(this@MainActivity, R.drawable.ic_sahl_star, 14, C.GOLD).apply { gone(true) }
                 val name = label("", 15f).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE }
                 val sub = label("", 12f, C.SUB).apply { maxLines = 1 }
-                val check = label("", 18f, C.GREEN)
+                val check = SahlUi.iconView(this@MainActivity, R.drawable.ic_sahl_check, 20, C.GREEN).apply { gone(true) }
                 row = LinearLayout(this@MainActivity).apply {
                     orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
                     setPadding(dp(14), dp(8), dp(14), dp(8))
                     val frame = FrameLayout(this@MainActivity).apply {
-                        background = round(C.CARD, 12)
+                        background = round(C.CARD, 12, C.LINE)
                         addView(ic, FrameLayout.LayoutParams(dp(26), dp(26), Gravity.CENTER))
                         addView(img, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
                     }
                     addView(frame, LinearLayout.LayoutParams(dp(46), dp(46)))
                     addView(LinearLayout(this@MainActivity).apply {
-                        orientation = LinearLayout.VERTICAL; setPadding(dp(14), 0, 0, 0)
-                        addView(name)
+                        orientation = LinearLayout.VERTICAL; setPaddingRelative(dp(14), 0, 0, 0)
+                        addView(LinearLayout(this@MainActivity).apply {
+                            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+                            addView(star, LinearLayout.LayoutParams(dp(14), dp(14)).apply { marginEnd = dp(5) })
+                            addView(name, lp(0, WRAP_CONTENT, 1f))
+                        })
                         addView(sub)
                     }, lp(0, WRAP_CONTENT, 1f))
-                    addView(check)
+                    addView(check, LinearLayout.LayoutParams(dp(20), dp(20)).apply { marginStart = dp(8) })
                 }
-                h = Holder(ic, img, name, sub, check)
+                h = Holder(ic, img, star, name, sub, check)
                 row.tag = h
             }
             val f = items[p]
             val m = rowMeta[f.absolutePath] ?: buildMeta(f, df).also { rowMeta[f.absolutePath] = it }
-            h.name.text = if (f.absolutePath in favSet) "★ " + f.name else f.name
+            h.star.gone(f.absolutePath !in favSet)
+            h.name.text = f.name
             h.sub.text = when {
                 searching != null -> f.parent?.removePrefix(Fs.root.absolutePath)?.ifEmpty { "/" } ?: ""
                 m.isDir -> t("${m.count} items", "${m.count} عنصر") +
@@ -1088,9 +1180,10 @@ class MainActivity : Activity() {
                 else -> m.size.human() + " · " + m.dateStr
             }
             val on = f in sel
-            h.check.text = if (on) "✔" else ""
+            h.check.gone(!on)
             row.background = if (on) selBg else null
             h.ic.setImageResource(m.iconRes)
+            h.ic.setColorFilter(if (m.isDir) C.GREEN else C.TEXT)
             h.img.setImageDrawable(null); h.img.visibility = View.INVISIBLE
             if (m.isThumb) {
                 val key = f.absolutePath + m.mod
