@@ -39,6 +39,7 @@ import java.io.File
 import java.text.DateFormat
 import java.util.Date
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Sahl Files — the phone file manager.
@@ -48,8 +49,12 @@ import java.util.concurrent.Executors
 class MainActivity : Activity() {
     private val main = Handler(Looper.getMainLooper())
     private val prefs by lazy { getSharedPreferences("app", MODE_PRIVATE) }
-    private val thumbs = LruCache<String, Bitmap>(120)
+    private val thumbs = object : LruCache<String, Bitmap>(10 * 1024 * 1024) {
+        override fun sizeOf(key: String, value: Bitmap): Int = value.byteCount
+    }
     private val thumbPool = Executors.newFixedThreadPool(3)
+    private val ioPool = Executors.newSingleThreadExecutor()
+    private val loadGen = AtomicLong(0)
     private class RowMeta(val isDir: Boolean, val size: Long, val mod: Long, val count: Int, val iconRes: Int, val isThumb: Boolean, val dateStr: String)
     private val rowMeta = java.util.concurrent.ConcurrentHashMap<String, RowMeta>()
 
@@ -167,9 +172,12 @@ class MainActivity : Activity() {
     }
 
     override fun onDestroy() {
+        loadGen.incrementAndGet()
         try { unregisterReceiver(mediaRx) } catch (_: Exception) {}
         super.onDestroy()
+        thumbs.evictAll()
         thumbPool.shutdownNow()
+        ioPool.shutdownNow()
     }
 
     // ------------------------------------------------------------------ permission
@@ -559,12 +567,16 @@ class MainActivity : Activity() {
         if (!keep) savePos()
         searching = null
         val target = if (d.isDirectory) d else Fs.root
-        Thread {
+        val gen = loadGen.incrementAndGet()
+        ioPool.execute {
+            if (loadGen.get() != gen) return@execute
             val all = (target.listFiles() ?: emptyArray()).filter { showHidden || !it.name.startsWith(".") }
             val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
             for (f in all) rowMeta[f.absolutePath] = buildMeta(f, df)
             val s = sorted(all)
+            if (loadGen.get() != gen) return@execute
             main.post {
+                if (isFinishing || loadGen.get() != gen) return@post
                 dir = target; items = s
                 if (activeTab in tabs.indices) {
                     tabs[activeTab].dir = target
@@ -589,7 +601,7 @@ class MainActivity : Activity() {
                 measureFolders()
                 swipe.isRefreshing = false
             }
-        }.start()
+        }
     }
 
     /** Reloads what is on screen (pull down, or the ↻ button). */
@@ -638,6 +650,7 @@ class MainActivity : Activity() {
         val (d, set) = progress(t("Adding files", "جارٍ إضافة الملفات"))
         Thread {
             var last: File? = null; var bad = 0
+            val added = ArrayList<File>()
             uris.forEachIndexed { i, u ->
                 try {
                     var name = "file"
@@ -646,8 +659,10 @@ class MainActivity : Activity() {
                     set("${i + 1}/${uris.size} · ${target.name}", i * 100 / uris.size)
                     contentResolver.openInputStream(u)!!.use { inp -> target.outputStream().use { inp.copyTo(it, 256 * 1024) } }
                     last = target
+                    added.add(target)
                 } catch (e: Exception) { bad++ }
             }
+            if (added.isNotEmpty()) Fs.notifyMediaChanged(this, added)
             main.post {
                 d.dismiss()
                 toast(if (bad > 0) t("$bad files could not be added", "تعذّرت إضافة $bad ملف") else t("Added ${uris.size} files ✓", "تمت إضافة ${uris.size} ملف ✓"))
@@ -729,57 +744,6 @@ class MainActivity : Activity() {
                 toast(t("Compressing in background…", "جارٍ الضغط في الخلفية…"))
             }
             .setNegativeButton(t("Cancel", "إلغاء"), null).show()
-    }
-
-    private fun zipMenu(f: File) {
-        val (d, _) = progress(t("Reading", "جارٍ القراءة"))
-        Thread {
-            val entries = try { Zip.list(f) } catch (e: Exception) { null }
-            main.post {
-                d.dismiss()
-                if (entries == null) {
-                    dialog().setTitle(f.name).setMessage(t("This zip is damaged or uses a format Sahl Files can't read (password or RAR/7z).", "هذا الملف تالف أو بصيغة لا يقرؤها سهل للملفات (كلمة مرور أو RAR/7z)."))
-                        .setPositiveButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, f) }.setNegativeButton(t("Close", "إغلاق"), null).show()
-                    return@post
-                }
-                val files = entries.filter { !it.dir }
-                val total = files.sumOf { it.size.coerceAtLeast(0) }
-                val preview = files.take(12).joinToString("\n") { "• ${it.name}" } + if (files.size > 12) "\n…" else ""
-                val folder = File(f.parentFile, f.nameWithoutExtension)
-                dialog().setTitle("🗜 ${f.name}")
-                    .setMessage(t("${files.size} files · ${total.human()} when extracted\n\n", "${files.size} ملف · ${total.human()} بعد الفك\n\n") + preview)
-                    .setPositiveButton(t("Extract all", "فك الكل")) { _, _ -> unzip(f, Fs.freeName(f.parentFile!!, folder.name), null, total) }
-                    .setNeutralButton(t("Choose files", "اختيار ملفات")) { _, _ -> pickFromZip(f, files, folder) }
-                    .setNegativeButton(t("Open with…", "فتح بواسطة…")) { _, _ -> Fs.open(this, f) }
-                    .show()
-            }
-        }.start()
-    }
-
-    private fun pickFromZip(f: File, files: List<Zip.Entry>, folder: File) {
-        val shown = files.take(500)
-        val checked = BooleanArray(shown.size)
-        dialog().setTitle(t("Choose files to extract", "اختر الملفات لفكّها"))
-            .setMultiChoiceItems(shown.map { "${it.name}  (${it.size.coerceAtLeast(0).human()})" }.toTypedArray(), checked) { _, i, on -> checked[i] = on }
-            .setPositiveButton(t("Extract", "فك")) { _, _ ->
-                val only = shown.filterIndexed { i, _ -> checked[i] }
-                if (only.isEmpty()) toast(t("Nothing chosen", "لم يتم اختيار شيء"))
-                else unzip(f, Fs.freeName(f.parentFile!!, folder.name), only.map { it.name }.toSet(), only.sumOf { it.size.coerceAtLeast(0) })
-            }
-            .setNegativeButton(t("Cancel", "إلغاء"), null).show()
-    }
-
-    private fun unzip(f: File, dest: File, only: Set<String>?, total: Long) {
-        val (d, set) = progress(t("Extracting", "جارٍ الفك"))
-        val tot = total.coerceAtLeast(1)
-        Thread {
-            val n = try { Zip.extract(f, dest, only) { name, done -> set("$name · ${done.human()}", (done * 100 / tot).toInt().coerceAtMost(100)) } } catch (e: Exception) { -1 }
-            main.post {
-                d.dismiss()
-                if (n < 0) toast(t("Could not extract — the zip may be damaged", "تعذّر الفك — قد يكون الملف تالفًا"))
-                else { toast(t("Extracted $n files ✓", "تم فك $n ملف ✓")); load(dest) }
-            }
-        }.start()
     }
 
     private fun storage() {
@@ -913,8 +877,10 @@ class MainActivity : Activity() {
         ask(t("New name", "الاسم الجديد"), f.name) { n ->
             val to = File(f.parentFile, Fs.cleanName(n))
             if (to.exists()) toast(t("That name is taken", "الاسم مستخدم"))
-            else if (f.renameTo(to)) load(dir, keep = true, select = to.absolutePath)
-            else toast(t("Could not rename", "تعذّرت إعادة التسمية"))
+            else if (f.renameTo(to)) {
+                Fs.notifyMediaChanged(this, listOf(f, to))
+                load(dir, keep = true, select = to.absolutePath)
+            } else toast(t("Could not rename", "تعذّرت إعادة التسمية"))
         }
     }
 
@@ -933,11 +899,13 @@ class MainActivity : Activity() {
         val (d, set) = progress(t("Deleting", "جارٍ الحذف"))
         Thread {
             var bad = 0
+            val removed = ArrayList<File>()
             list.forEachIndexed { i, f ->
                 set(f.name, i * 100 / list.size)
                 val ok = if (toBin) Trash.put(f) else f.deleteRecursively()
-                if (!ok) bad++
+                if (ok) removed.add(f) else bad++
             }
+            if (removed.isNotEmpty()) Fs.notifyMediaChanged(this, removed)
             main.post {
                 d.dismiss()
                 toast(if (bad > 0) t("$bad items could not be deleted", "تعذّر حذف $bad عنصر") else t("Done ✓", "تم ✓"))
@@ -981,18 +949,27 @@ class MainActivity : Activity() {
 
     private fun search() = ask(t("Search in this folder", "بحث في هذا المجلد")) { q ->
         val from = dir
+        val gen = loadGen.incrementAndGet()
         val (d, set) = progress(t("Searching…", "جارٍ البحث…"))
-        Thread {
+        ioPool.execute {
             val res = ArrayList<File>(); var n = 0
-            for (f in from.walkTopDown().onEnter { showHidden || !it.name.startsWith(".") || it == from }) {
+            val visited = HashSet<String>()
+            for (f in from.walkTopDown().onEnter { dirEntry ->
+                if (loadGen.get() != gen) false
+                else if (dirEntry != from && (Fs.isSymlink(dirEntry) || (!showHidden && dirEntry.name.startsWith(".")))) false
+                else visited.add(try { dirEntry.canonicalPath } catch (_: Exception) { dirEntry.absolutePath })
+            }) {
+                if (loadGen.get() != gen) break
                 if (f != from && f.name.contains(q, true)) { res.add(f); if (res.size >= 3000) break }
                 if (++n % 500 == 0) set(t("$n checked · ${res.size} found", "تم فحص $n · وُجد ${res.size}"), -1)
             }
+            val sortedRes = if (loadGen.get() == gen) sorted(res) else emptyList()
             main.post {
-                d.dismiss()
-                showVirtual(t("🔍 “$q” · ${res.size} results", "🔍 «$q» · ${res.size} نتيجة"), sorted(res))
+                try { d.dismiss() } catch (_: Exception) {}
+                if (isFinishing || loadGen.get() != gen) return@post
+                showVirtual(t("🔍 “$q” · ${res.size} results", "🔍 «$q» · ${res.size} نتيجة"), sortedRes)
             }
-        }.start()
+        }
     }
 
     private fun menu() {
@@ -1036,6 +1013,7 @@ class MainActivity : Activity() {
                                 val (rd, _) = progress(t("Restoring", "جارٍ الاستعادة"))
                                 Thread {
                                     val ok = Trash.restore(it)
+                                    if (ok) Fs.notifyMediaChanged(this, listOf(File(it.from)))
                                     main.post {
                                         rd.dismiss()
                                         toast(if (ok) t("Restored ✓", "تمت الاستعادة ✓") else t("Could not restore", "تعذّرت الاستعادة"))

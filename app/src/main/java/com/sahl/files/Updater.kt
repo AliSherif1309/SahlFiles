@@ -28,23 +28,32 @@ object Updater {
     fun tr(c: Context, en: String, arText: String) = if (ar(c)) arText else en
 
     /** Blocking — call off the main thread. Returns a release only if it is newer. */
-    fun fetchNewer(): Release? = try {
-        val con = (URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection).apply {
-            connectTimeout = 8000; readTimeout = 8000
-            setRequestProperty("Accept", "application/vnd.github+json")
+    fun fetchNewer(): Release? {
+        var con: HttpURLConnection? = null
+        return try {
+            con = (URL("https://api.github.com/repos/$REPO/releases/latest").openConnection() as HttpURLConnection).apply {
+                connectTimeout = 8000; readTimeout = 8000
+                setRequestProperty("Accept", "application/vnd.github+json")
+            }
+            if (con.responseCode !in 200..299) return null
+            val body = con.inputStream.bufferedReader().use { it.readText() }
+            val j = JSONObject(body)
+            val tag = j.getString("tag_name")                       // e.g. v1.7
+            val code = tag.substringAfterLast('.').toIntOrNull() ?: 0
+            val assets = j.getJSONArray("assets")
+            var url = ""
+            for (i in 0 until assets.length()) {
+                val a = assets.getJSONObject(i)
+                if (a.getString("name").endsWith(".apk")) url = a.getString("browser_download_url")
+            }
+            if (code > BuildConfig.VERSION_CODE && url.isNotEmpty())
+                Release(code, tag, url, j.optString("body").lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: "") else null
+        } catch (e: Exception) {
+            null
+        } finally {
+            con?.disconnect()
         }
-        val j = JSONObject(con.inputStream.bufferedReader().readText())
-        val tag = j.getString("tag_name")                       // e.g. v1.7
-        val code = tag.substringAfterLast('.').toIntOrNull() ?: 0
-        val assets = j.getJSONArray("assets")
-        var url = ""
-        for (i in 0 until assets.length()) {
-            val a = assets.getJSONObject(i)
-            if (a.getString("name").endsWith(".apk")) url = a.getString("browser_download_url")
-        }
-        if (code > BuildConfig.VERSION_CODE && url.isNotEmpty())
-            Release(code, tag, url, j.optString("body").lineSequence().firstOrNull { it.isNotBlank() }?.trim() ?: "") else null
-    } catch (e: Exception) { null }
+    }
 
     /** Opens the APK link in the browser, which downloads it; tap the download to install. */
     fun downloadAndInstall(ctx: Context, r: Release) {

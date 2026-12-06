@@ -25,9 +25,13 @@ import java.util.zip.ZipOutputStream
  * plus browse & extract 7z, RAR, TAR, TAR.GZ, TGZ, GZ, and TAR.XZ.
  */
 object Zip {
+    const val MAX_ENTRIES = 20_000
+    const val MAX_UNCOMPRESSED_BYTES = 4L * 1024 * 1024 * 1024
+
     class Entry(val name: String, val size: Long, val dir: Boolean, val encrypted: Boolean = false)
     class PasswordRequiredException : Exception("Password required or incorrect")
     class UnsupportedArchiveException(msg: String) : Exception(msg)
+    class ArchiveLimitException(msg: String) : Exception(msg)
 
     private val zipExts = setOf("zip", "jar", "epub", "apks", "xapk")
     private val archiveExts = zipExts + setOf("7z", "rar", "tar", "gz", "tgz", "xz", "txz")
@@ -40,43 +44,63 @@ object Zip {
         return n.endsWith(".tar") || n.endsWith(".tar.gz") || n.endsWith(".tgz") || n.endsWith(".tar.xz") || n.endsWith(".txz")
     }
 
-    private fun cleanEntryPath(raw: String): String =
-        raw.replace('\\', '/').split('/').filter { it.isNotBlank() && it != "." && it != ".." }.joinToString("/")
+    /**
+     * Resolves an archive entry path safely inside [dest].
+     * Rejects Zip-Slip traversal (`..`), absolute paths (`/`, `\`), and Windows drive prefixes (`C:\`).
+     */
+    fun safeEntryFile(dest: File, raw: String): File? {
+        if (raw.isEmpty() || raw.startsWith("/") || raw.startsWith("\\")) return null
+        if (raw.length >= 2 && raw[1] == ':') return null
+        val normalized = raw.replace('\\', '/')
+        val segments = normalized.split('/')
+        if (segments.any { it == ".." }) return null
+        val clean = segments.filter { it.isNotBlank() && it != "." }.joinToString("/")
+        if (clean.isEmpty()) return null
+        val root = dest.canonicalPath + File.separator
+        val out = File(dest, clean)
+        return if (out.canonicalPath.startsWith(root)) out else null
+    }
 
     private fun openZip4j(f: File, password: String?): ZipFile {
         val charsets = listOf(Charsets.UTF_8, runCatching { Charset.forName("windows-1256") }.getOrNull()).filterNotNull()
         var last: Exception? = null
         for (cs in charsets) {
+            var zf: ZipFile? = null
             try {
-                val zf = ZipFile(f)
+                zf = ZipFile(f)
                 zf.charset = cs
                 if (!password.isNullOrEmpty()) zf.setPassword(password.toCharArray())
                 zf.fileHeaders
                 return zf
             } catch (e: Exception) {
+                try { zf?.close() } catch (_: Exception) {}
                 last = e
             }
         }
         throw last ?: IllegalStateException("bad zip")
     }
 
+    private fun openRar(f: File, password: String?): Archive =
+        if (!password.isNullOrEmpty()) Archive(f, password) else Archive(f)
+
     fun list(f: File, password: String? = null): List<Entry> {
         val ext = f.extension.lowercase()
         return when {
             ext in zipExts -> {
-                val zf = openZip4j(f, password)
-                val headers = zf.fileHeaders
-                if (headers.any { it.isEncrypted } && password.isNullOrEmpty()) throw PasswordRequiredException()
-                if (!password.isNullOrEmpty() && headers.any { it.isEncrypted && !it.isDirectory }) {
-                    // Verify password on first encrypted file entry
-                    val first = headers.first { it.isEncrypted && !it.isDirectory }
-                    try {
-                        zf.getInputStream(first).use { it.read(ByteArray(64)) }
-                    } catch (e: ZipException) {
-                        if (e.type == ZipException.Type.WRONG_PASSWORD) throw PasswordRequiredException()
+                openZip4j(f, password).use { zf ->
+                    val headers = zf.fileHeaders
+                    if (headers.any { it.isEncrypted } && password.isNullOrEmpty()) throw PasswordRequiredException()
+                    if (!password.isNullOrEmpty() && headers.any { it.isEncrypted && !it.isDirectory }) {
+                        // Verify password on first encrypted file entry
+                        val first = headers.first { it.isEncrypted && !it.isDirectory }
+                        try {
+                            zf.getInputStream(first).use { it.read(ByteArray(64)) }
+                        } catch (e: ZipException) {
+                            if (e.type == ZipException.Type.WRONG_PASSWORD) throw PasswordRequiredException()
+                        }
                     }
+                    headers.map { Entry(it.fileName, it.uncompressedSize.coerceAtLeast(0L), it.isDirectory, it.isEncrypted) }
                 }
-                headers.map { Entry(it.fileName, it.uncompressedSize.coerceAtLeast(0L), it.isDirectory, it.isEncrypted) }
             }
             ext == "7z" -> {
                 val b = SevenZFile.Builder().setFile(f)
@@ -96,7 +120,7 @@ object Zip {
             }
             ext == "rar" -> {
                 try {
-                    Archive(f).use { arc ->
+                    openRar(f, password).use { arc ->
                         if (arc.isEncrypted && password.isNullOrEmpty()) throw PasswordRequiredException()
                         arc.fileHeaders.map { fh ->
                             Entry(fh.fileName.replace('\\', '/'), fh.fullUnpackSize.coerceAtLeast(0L), fh.isDirectory, fh.isEncrypted)
@@ -126,12 +150,17 @@ object Zip {
     private fun openTarStream(f: File): TarArchiveInputStream {
         val n = f.name.lowercase()
         val raw: InputStream = BufferedInputStream(f.inputStream(), 256 * 1024)
-        val decompressed: InputStream = when {
-            n.endsWith(".tar.gz") || n.endsWith(".tgz") -> GzipCompressorInputStream(raw)
-            n.endsWith(".tar.xz") || n.endsWith(".txz") -> XZCompressorInputStream(raw)
-            else -> raw
+        return try {
+            val decompressed: InputStream = when {
+                n.endsWith(".tar.gz") || n.endsWith(".tgz") -> GzipCompressorInputStream(raw)
+                n.endsWith(".tar.xz") || n.endsWith(".txz") -> XZCompressorInputStream(raw)
+                else -> raw
+            }
+            TarArchiveInputStream(decompressed)
+        } catch (e: Exception) {
+            try { raw.close() } catch (_: Exception) {}
+            throw e
         }
-        return TarArchiveInputStream(decompressed)
     }
 
     /** Extracts all entries (or only [only]) into [dest]. Never writes outside [dest]. Returns files written. */
@@ -142,14 +171,32 @@ object Zip {
         password: String? = null,
         isCancelled: () -> Boolean = { false },
         waitIfPaused: () -> Unit = {},
+        maxEntries: Int = MAX_ENTRIES,
+        maxBytes: Long = MAX_UNCOMPRESSED_BYTES,
         tick: (String, Long) -> Unit
     ): Int {
         dest.mkdirs()
-        val root = dest.canonicalPath + File.separator
+        val usable = dest.usableSpace
+        val effectiveMaxBytes = if (usable > 0L) minOf(maxBytes, usable) else maxBytes
         var done = 0L
         var count = 0
+        var entriesSeen = 0
+        val createdFiles = ArrayList<File>()
         val buf = ByteArray(256 * 1024)
         val ext = f.extension.lowercase()
+
+        fun cleanupPartial() {
+            for (cf in createdFiles.asReversed()) {
+                try { cf.delete() } catch (_: Exception) {}
+            }
+        }
+
+        fun checkEntryLimit() {
+            if (++entriesSeen > maxEntries) {
+                cleanupPartial()
+                throw ArchiveLimitException("Archive exceeds max entry count ($maxEntries)")
+            }
+        }
 
         fun copyStream(inp: InputStream, out: File, mtime: Long): Boolean {
             out.parentFile?.mkdirs()
@@ -165,12 +212,19 @@ object Zip {
                         }
                         val n = inp.read(buf)
                         if (n < 0) break
+                        if (done + n > effectiveMaxBytes) {
+                            try { o.close() } catch (_: Exception) {}
+                            target.delete()
+                            cleanupPartial()
+                            throw ArchiveLimitException("Archive exceeds max uncompressed size ($effectiveMaxBytes bytes)")
+                        }
                         o.write(buf, 0, n)
                         done += n
                         tick(target.name, done)
                     }
                 }
                 if (mtime > 0) target.setLastModified(mtime)
+                createdFiles.add(target)
                 return true
             } catch (e: Exception) {
                 target.delete()
@@ -180,23 +234,22 @@ object Zip {
 
         when {
             ext in zipExts -> {
-                val zf = openZip4j(f, password)
-                for (fh in zf.fileHeaders) {
-                    if (isCancelled()) break
-                    if (only != null && fh.fileName !in only) continue
-                    val clean = cleanEntryPath(fh.fileName)
-                    if (clean.isEmpty()) continue
-                    val out = File(dest, clean)
-                    if (!out.canonicalPath.startsWith(root)) continue
-                    if (fh.isDirectory) { out.mkdirs(); continue }
-                    if (fh.isEncrypted && password.isNullOrEmpty()) throw PasswordRequiredException()
-                    try {
-                        zf.getInputStream(fh).use { inp ->
-                            if (copyStream(inp, out, fh.lastModifiedTimeEpoch)) count++
+                openZip4j(f, password).use { zf ->
+                    for (fh in zf.fileHeaders) {
+                        if (isCancelled()) break
+                        if (only != null && fh.fileName !in only) continue
+                        checkEntryLimit()
+                        val out = safeEntryFile(dest, fh.fileName) ?: continue
+                        if (fh.isDirectory) { out.mkdirs(); continue }
+                        if (fh.isEncrypted && password.isNullOrEmpty()) throw PasswordRequiredException()
+                        try {
+                            zf.getInputStream(fh).use { inp ->
+                                if (copyStream(inp, out, fh.lastModifiedTimeEpoch)) count++
+                            }
+                        } catch (e: ZipException) {
+                            if (e.type == ZipException.Type.WRONG_PASSWORD) throw PasswordRequiredException()
+                            throw e
                         }
-                    } catch (e: ZipException) {
-                        if (e.type == ZipException.Type.WRONG_PASSWORD) throw PasswordRequiredException()
-                        throw e
                     }
                 }
             }
@@ -208,10 +261,8 @@ object Zip {
                         while (!isCancelled()) {
                             val e = sz.nextEntry ?: break
                             if (only != null && e.name !in only) continue
-                            val clean = cleanEntryPath(e.name)
-                            if (clean.isEmpty()) continue
-                            val out = File(dest, clean)
-                            if (!out.canonicalPath.startsWith(root)) continue
+                            checkEntryLimit()
+                            val out = safeEntryFile(dest, e.name) ?: continue
                             if (e.isDirectory) { out.mkdirs(); continue }
                             val inp = sz.getInputStream(e)
                             if (copyStream(inp, out, if (e.hasLastModifiedDate) e.lastModifiedDate.time else 0L)) count++
@@ -223,16 +274,14 @@ object Zip {
             }
             ext == "rar" -> {
                 try {
-                    Archive(f).use { arc ->
+                    openRar(f, password).use { arc ->
                         if (arc.isEncrypted && password.isNullOrEmpty()) throw PasswordRequiredException()
                         while (!isCancelled()) {
                             val fh = arc.nextFileHeader() ?: break
                             val name = fh.fileName.replace('\\', '/')
                             if (only != null && name !in only && fh.fileName !in only) continue
-                            val clean = cleanEntryPath(name)
-                            if (clean.isEmpty()) continue
-                            val out = File(dest, clean)
-                            if (!out.canonicalPath.startsWith(root)) continue
+                            checkEntryLimit()
+                            val out = safeEntryFile(dest, fh.fileName) ?: continue
                             if (fh.isDirectory) { out.mkdirs(); continue }
                             arc.getInputStream(fh).use { inp ->
                                 if (copyStream(inp, out, fh.mTime?.time ?: 0L)) count++
@@ -248,21 +297,25 @@ object Zip {
                     while (!isCancelled()) {
                         val e = tar.nextEntry ?: break
                         if (only != null && e.name !in only) continue
-                        val clean = cleanEntryPath(e.name)
-                        if (clean.isEmpty()) continue
-                        val out = File(dest, clean)
-                        if (!out.canonicalPath.startsWith(root)) continue
+                        checkEntryLimit()
+                        val out = safeEntryFile(dest, e.name) ?: continue
                         if (e.isDirectory) { out.mkdirs(); continue }
                         if (copyStream(tar, out, e.lastModifiedDate.time)) count++
                     }
                 }
             }
             ext == "gz" || ext == "xz" -> {
+                checkEntryLimit()
                 val outName = f.nameWithoutExtension.ifEmpty { "file" }
-                val out = File(dest, Fs.cleanName(outName))
-                if (out.canonicalPath.startsWith(root)) {
+                val out = safeEntryFile(dest, Fs.cleanName(outName))
+                if (out != null) {
                     val raw = BufferedInputStream(f.inputStream(), 256 * 1024)
-                    val inp = if (ext == "gz") GzipCompressorInputStream(raw) else XZCompressorInputStream(raw)
+                    val inp = try {
+                        if (ext == "gz") GzipCompressorInputStream(raw) else XZCompressorInputStream(raw)
+                    } catch (e: Exception) {
+                        try { raw.close() } catch (_: Exception) {}
+                        throw e
+                    }
                     inp.use { if (copyStream(it, out, f.lastModified())) count++ }
                 }
             }
@@ -273,8 +326,7 @@ object Zip {
     /** Extracts a single entry to app cache for quick preview. */
     fun extractSingleToCache(c: Context, f: File, entryName: String, password: String? = null): File? {
         val dir = File(c.cacheDir, "archive_preview/${f.name.hashCode()}").apply { mkdirs() }
-        val clean = cleanEntryPath(entryName)
-        val expected = File(dir, clean)
+        val expected = safeEntryFile(dir, entryName) ?: return null
         if (expected.exists() && expected.isFile) expected.delete()
         val n = extract(f, dir, only = setOf(entryName), password = password) { _, _ -> }
         return if (n > 0 && expected.exists()) expected else null
@@ -291,32 +343,49 @@ object Zip {
     ) {
         var done = 0L
         val buf = ByteArray(256 * 1024)
-        if (!password.isNullOrEmpty()) {
-            val zf = ZipFile(target, password.toCharArray())
-            val params = ZipParameters().apply {
-                isEncryptFiles = true
-                encryptionMethod = EncryptionMethod.AES
-                aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256
+        val targetCanon = try { target.canonicalPath } catch (_: Exception) { target.absolutePath }
+
+        fun safeWalk(dir: File): Sequence<File> {
+            val visited = HashSet<String>()
+            return dir.walkTopDown().onEnter { d ->
+                if (Fs.isSymlink(d)) false
+                else visited.add(try { d.canonicalPath } catch (_: Exception) { d.absolutePath })
             }
-            for (s in src) {
-                if (isCancelled()) return
-                val base = s.parentFile?.absolutePath?.length?.plus(1) ?: 0
-                val files = if (s.isDirectory) s.walkTopDown().filter { it.isFile && it.absolutePath != target.absolutePath }.toList() else listOf(s)
-                for (f in files) {
+        }
+
+        if (!password.isNullOrEmpty()) {
+            ZipFile(target, password.toCharArray()).use { zf ->
+                val params = ZipParameters().apply {
+                    isEncryptFiles = true
+                    encryptionMethod = EncryptionMethod.AES
+                    aesKeyStrength = AesKeyStrength.KEY_STRENGTH_256
+                }
+                for (s in src) {
                     if (isCancelled()) return
-                    val rel = if (s.isDirectory) f.absolutePath.substring(base) else f.name
-                    params.fileNameInZip = rel
-                    params.lastModifiedFileTime = f.lastModified()
-                    val tracked = object : FilterInputStream(f.inputStream().buffered(256 * 1024)) {
-                        override fun read(b: ByteArray, off: Int, len: Int): Int {
-                            waitIfPaused()
-                            if (isCancelled()) throw java.io.InterruptedIOException("cancelled")
-                            val n = super.read(b, off, len)
-                            if (n > 0) { done += n; tick(f.name, done) }
-                            return n
+                    if (Fs.isSymlink(s)) continue
+                    val base = s.parentFile?.absolutePath?.length?.plus(1) ?: 0
+                    val files = if (s.isDirectory) {
+                        safeWalk(s).filter {
+                            it.isFile && !Fs.isSymlink(it) &&
+                                (try { it.canonicalPath } catch (_: Exception) { it.absolutePath }) != targetCanon
+                        }.toList()
+                    } else listOf(s)
+                    for (f in files) {
+                        if (isCancelled()) return
+                        val rel = if (s.isDirectory) f.absolutePath.substring(base) else f.name
+                        params.fileNameInZip = rel
+                        params.lastModifiedFileTime = f.lastModified()
+                        val tracked = object : FilterInputStream(f.inputStream().buffered(256 * 1024)) {
+                            override fun read(b: ByteArray, off: Int, len: Int): Int {
+                                waitIfPaused()
+                                if (isCancelled()) throw java.io.InterruptedIOException("cancelled")
+                                val n = super.read(b, off, len)
+                                if (n > 0) { done += n; tick(f.name, done) }
+                                return n
+                            }
                         }
+                        tracked.use { zf.addStream(it, params) }
                     }
-                    tracked.use { zf.addStream(it, params) }
                 }
             }
             return
@@ -325,11 +394,13 @@ object Zip {
         ZipOutputStream(target.outputStream().buffered(256 * 1024), Charsets.UTF_8).use { z ->
             for (s in src) {
                 if (isCancelled()) return
+                if (Fs.isSymlink(s)) continue
                 if (s.isDirectory) {
                     val base = s.parentFile?.absolutePath?.length?.plus(1) ?: 0
-                    for (f in s.walkTopDown()) {
+                    for (f in safeWalk(s)) {
                         if (isCancelled()) return
-                        if (f.absolutePath == target.absolutePath) continue
+                        if (Fs.isSymlink(f)) continue
+                        if ((try { f.canonicalPath } catch (_: Exception) { f.absolutePath }) == targetCanon) continue
                         val rel = f.absolutePath.substring(base) + if (f.isDirectory) "/" else ""
                         z.putNextEntry(ZipEntry(rel).apply { time = f.lastModified() })
                         if (f.isFile) f.inputStream().use { i ->

@@ -33,6 +33,7 @@ import org.json.JSONObject
 import java.io.File
 import java.nio.charset.Charset
 import java.util.concurrent.Executors
+import java.util.concurrent.atomic.AtomicLong
 
 /**
  * Built-in viewers: pictures (pinch to zoom, next / previous), text and code, web pages (HTML),
@@ -59,12 +60,15 @@ class ViewerActivity : Activity() {
     }
 
     private val main = Handler(Looper.getMainLooper())
+    private val ioPool = Executors.newSingleThreadExecutor()
+    private val showGen = AtomicLong(0)
     private lateinit var file: File
     private lateinit var body: FrameLayout
     private lateinit var title: TextView
+    private var siblingsDir: String? = null
     private var siblings: List<File> = emptyList()
-    private var pdf: PdfRenderer? = null
-    private var pfd: ParcelFileDescriptor? = null
+    @Volatile private var pdf: PdfRenderer? = null
+    @Volatile private var pfd: ParcelFileDescriptor? = null
     private var wrap = true
 
     override fun onCreate(b: Bundle?) {
@@ -93,21 +97,41 @@ class ViewerActivity : Activity() {
         show(file)
     }
 
+    private fun closePdf() {
+        val r = pdf
+        val fd = pfd
+        pdf = null
+        pfd = null
+        if (r != null) {
+            synchronized(r) {
+                try { r.close() } catch (_: Exception) {}
+                try { fd?.close() } catch (_: Exception) {}
+            }
+        } else {
+            try { fd?.close() } catch (_: Exception) {}
+        }
+    }
+
     override fun onDestroy() {
+        showGen.incrementAndGet()
+        closePdf()
+        pages.evictAll()
+        renderPool.shutdownNow()
+        ioPool.shutdownNow()
         super.onDestroy()
-        try { pdf?.close(); pfd?.close() } catch (_: Exception) {}
     }
 
     private fun show(f: File) {
+        val gen = showGen.incrementAndGet()
         file = f; title.text = f.name
         body.removeAllViews()
-        try { pdf?.close(); pfd?.close() } catch (_: Exception) {}; pdf = null; pfd = null
+        closePdf()
         when (kind(f)) {
             "text" -> showText(f)
             "html" -> showWeb(Uri.fromFile(f).toString(), html = true)
-            "image" -> showImage(f)
+            "image" -> showImage(f, gen)
             "video", "audio" -> showMedia(f)
-            "pdf" -> showPdf(f)
+            "pdf" -> showPdf(f, gen)
             else -> { Fs.open(this, f); finish() }
         }
     }
@@ -325,12 +349,26 @@ class ViewerActivity : Activity() {
             }, lp(WRAP_CONTENT).margins(this@ViewerActivity, r = 8))
             addView(button(t("Save", "حفظ")) {
                 val txt = ed.text.toString()
-                try {
-                    val tmp = File(file.parentFile, "." + file.name + ".saving")
-                    tmp.writeText(txt, Charsets.UTF_8)
-                    if (!tmp.renameTo(file)) { file.writeText(txt, Charsets.UTF_8); tmp.delete() }
-                    toast(t("Saved ✓", "تم الحفظ ✓")); drawText(txt, txt, false)
-                } catch (e: Exception) { toast(t("Could not save here", "تعذّر الحفظ هنا")) }
+                val target = file
+                ioPool.execute {
+                    val saved = try {
+                        val tmp = File(target.parentFile, "." + target.name + ".saving")
+                        tmp.writeText(txt, Charsets.UTF_8)
+                        if (!tmp.renameTo(target)) { target.writeText(txt, Charsets.UTF_8); tmp.delete() }
+                        true
+                    } catch (_: Exception) {
+                        false
+                    }
+                    main.post {
+                        if (isFinishing) return@post
+                        if (saved) {
+                            toast(t("Saved ✓", "تم الحفظ ✓"))
+                            drawText(txt, txt, false)
+                        } else {
+                            toast(t("Could not save here", "تعذّر الحفظ هنا"))
+                        }
+                    }
+                }
             })
         }
         body.addView(bar, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
@@ -363,29 +401,54 @@ class ViewerActivity : Activity() {
         }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.END).apply { setMargins(dp(16), dp(16), dp(16), dp(16)) })
     }
 
-    private fun showImage(f: File) {
-        if (siblings.isEmpty()) siblings = (f.parentFile?.listFiles() ?: emptyArray())
-            .filter { kind(it) == "image" }.sortedBy { it.name.lowercase() }
+    private fun escapeAttr(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("\"", "&quot;")
+        .replace("'", "&#39;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+
+    private fun showImage(f: File, gen: Long) {
         val bg = if (C.night) "#000" else "#111"
+        val safeSrc = escapeAttr(Uri.fromFile(f).toString())
         val page = "<html><head><meta name='viewport' content='width=device-width,initial-scale=1,maximum-scale=8'>" +
             "<style>html,body{margin:0;height:100%;background:$bg;display:flex;align-items:center;justify-content:center}" +
             "img{max-width:100%;max-height:100%;object-fit:contain;image-orientation:from-image}</style></head>" +
-            "<body><img src='${Uri.fromFile(f)}'></body></html>"
+            "<body><img src=\"$safeSrc\"></body></html>"
         val w = web().apply { setBackgroundColor(Color.BLACK); settings.useWideViewPort = false }
         body.addView(w, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
         w.loadDataWithBaseURL(Uri.fromFile(f.parentFile ?: f).toString() + "/", page, "text/html", "utf-8", null)
 
-        val i = siblings.indexOfFirst { it.absolutePath == f.absolutePath }
-        if (siblings.size > 1 && i >= 0) {
-            fun nav(sym: String, to: Int, g: Int) = body.addView(TextView(this).apply {
-                text = sym; textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
-                background = round(0x66000000, 30)
-                setOnClickListener { show(siblings[(to + siblings.size) % siblings.size]) }
-            }, FrameLayout.LayoutParams(dp(52), dp(52), g or Gravity.CENTER_VERTICAL).apply { setMargins(dp(10), 0, dp(10), 0) })
-            nav("‹", i - 1, Gravity.LEFT); nav("›", i + 1, Gravity.RIGHT)
-            body.addView(label("${i + 1} / ${siblings.size}", 13f, Color.WHITE).apply {
-                setPadding(dp(12), dp(4), dp(12), dp(4)); background = round(0x66000000, 14)
-            }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(18) })
+        fun attachNav(list: List<File>) {
+            val i = list.indexOfFirst { it.absolutePath == f.absolutePath }
+            if (list.size > 1 && i >= 0) {
+                fun nav(sym: String, to: Int, g: Int) = body.addView(TextView(this).apply {
+                    text = sym; textSize = 26f; setTextColor(Color.WHITE); gravity = Gravity.CENTER
+                    background = round(0x66000000, 30)
+                    setOnClickListener { show(list[(to + list.size) % list.size]) }
+                }, FrameLayout.LayoutParams(dp(52), dp(52), g or Gravity.CENTER_VERTICAL).apply { setMargins(dp(10), 0, dp(10), 0) })
+                nav("‹", i - 1, Gravity.LEFT); nav("›", i + 1, Gravity.RIGHT)
+                body.addView(label("${i + 1} / ${list.size}", 13f, Color.WHITE).apply {
+                    setPadding(dp(12), dp(4), dp(12), dp(4)); background = round(0x66000000, 14)
+                }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(18) })
+            }
+        }
+
+        val parentPath = f.parentFile?.absolutePath
+        if (siblings.isNotEmpty() && siblingsDir == parentPath) {
+            attachNav(siblings)
+        } else {
+            ioPool.execute {
+                val scanned = (f.parentFile?.listFiles() ?: emptyArray())
+                    .filter { kind(it) == "image" }.sortedBy { it.name.lowercase() }
+                main.post {
+                    if (!isFinishing && showGen.get() == gen) {
+                        siblingsDir = parentPath
+                        siblings = scanned
+                        attachNav(scanned)
+                    }
+                }
+            }
         }
     }
 
@@ -409,51 +472,94 @@ class ViewerActivity : Activity() {
 
     // ---------------------------------------------------------------- PDF
 
-    private val pages = LruCache<Int, Bitmap>(8)
+    private val pages = object : LruCache<Int, Bitmap>(16 * 1024 * 1024) {
+        override fun sizeOf(key: Int, value: Bitmap): Int = value.byteCount
+    }
     private val renderPool = Executors.newSingleThreadExecutor()
 
-    private fun showPdf(f: File) {
-        val r = try {
-            pfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY); PdfRenderer(pfd!!)
-        } catch (e: Exception) { message(t("This PDF is protected or damaged. Use “Open with…”.", "ملف PDF محمي أو تالف. استخدم «فتح بواسطة…».")); return }
-        pdf = r; pages.evictAll()
-        val width = resources.displayMetrics.widthPixels
-        val lv = ListView(this).apply {
-            divider = null; setBackgroundColor(if (C.night) 0xFF222222.toInt() else 0xFFE0E0E0.toInt())
-            adapter = object : BaseAdapter() {
-                override fun getCount() = r.pageCount
-                override fun getItem(p: Int) = p
-                override fun getItemId(p: Int) = p.toLong()
-                override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
-                    val iv = (convert as? ImageView) ?: ImageView(this@ViewerActivity).apply {
-                        adjustViewBounds = true; setPadding(0, dp(4), 0, dp(4))
+    private fun showPdf(f: File, gen: Long) {
+        message(t("Opening…", "جارٍ الفتح…"))
+        renderPool.execute {
+            val (fd, r) = try {
+                val openedPfd = ParcelFileDescriptor.open(f, ParcelFileDescriptor.MODE_READ_ONLY)
+                try {
+                    openedPfd to PdfRenderer(openedPfd)
+                } catch (e: Exception) {
+                    try { openedPfd.close() } catch (_: Exception) {}
+                    throw e
+                }
+            } catch (_: Exception) {
+                main.post {
+                    if (!isFinishing && showGen.get() == gen) {
+                        body.removeAllViews()
+                        message(t("This PDF is protected or damaged. Use “Open with…”.", "ملف PDF محمي أو تالف. استخدم «فتح بواسطة…»."))
                     }
-                    iv.tag = p
-                    val cached = pages.get(p)
-                    if (cached != null) iv.setImageBitmap(cached)
-                    else {
-                        iv.setImageBitmap(null); iv.minimumHeight = (width * 1.4).toInt()
-                        renderPool.execute {
-                            val bmp = synchronized(r) {
-                                if (pdf !== r) return@execute
-                                r.openPage(p).use { pg ->
-                                    val h = (width.toFloat() * pg.height / pg.width).toInt()
-                                    Bitmap.createBitmap(width, h, Bitmap.Config.ARGB_8888).also {
-                                        it.eraseColor(Color.WHITE); pg.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                }
+                return@execute
+            }
+            main.post {
+                if (isFinishing || showGen.get() != gen) {
+                    synchronized(r) {
+                        try { r.close() } catch (_: Exception) {}
+                        try { fd.close() } catch (_: Exception) {}
+                    }
+                    return@post
+                }
+                pfd = fd; pdf = r; pages.evictAll()
+                body.removeAllViews()
+                val width = resources.displayMetrics.widthPixels
+                val maxDim = 4096
+                val maxPixels = 12_000_000L
+                val lv = ListView(this).apply {
+                    divider = null; setBackgroundColor(if (C.night) 0xFF222222.toInt() else 0xFFE0E0E0.toInt())
+                    adapter = object : BaseAdapter() {
+                        override fun getCount() = r.pageCount
+                        override fun getItem(p: Int) = p
+                        override fun getItemId(p: Int) = p.toLong()
+                        override fun getView(p: Int, convert: View?, parent: ViewGroup?): View {
+                            val iv = (convert as? ImageView) ?: ImageView(this@ViewerActivity).apply {
+                                adjustViewBounds = true; setPadding(0, dp(4), 0, dp(4))
+                            }
+                            iv.tag = p
+                            val cached = pages.get(p)
+                            if (cached != null) iv.setImageBitmap(cached)
+                            else {
+                                iv.setImageBitmap(null); iv.minimumHeight = (width * 1.4).toInt()
+                                renderPool.execute {
+                                    val bmp = synchronized(r) {
+                                        if (pdf !== r) return@execute
+                                        r.openPage(p).use { pg ->
+                                            var rw = width.coerceIn(1, maxDim)
+                                            var rh = (rw.toFloat() * pg.height / pg.width.coerceAtLeast(1)).toInt().coerceAtLeast(1)
+                                            if (rh > maxDim) {
+                                                val sc = maxDim.toFloat() / rh
+                                                rh = maxDim
+                                                rw = (rw * sc).toInt().coerceAtLeast(1)
+                                            }
+                                            val px = rw.toLong() * rh.toLong()
+                                            if (px > maxPixels) {
+                                                val sc = kotlin.math.sqrt(maxPixels.toDouble() / px.toDouble())
+                                                rw = (rw * sc).toInt().coerceAtLeast(1)
+                                                rh = (rh * sc).toInt().coerceAtLeast(1)
+                                            }
+                                            Bitmap.createBitmap(rw, rh, Bitmap.Config.ARGB_8888).also {
+                                                it.eraseColor(Color.WHITE); pg.render(it, null, null, PdfRenderer.Page.RENDER_MODE_FOR_DISPLAY)
+                                            }
+                                        }
                                     }
+                                    pages.put(p, bmp)
+                                    main.post { if (iv.tag == p) { iv.minimumHeight = 0; iv.setImageBitmap(bmp) } }
                                 }
                             }
-                            pages.put(p, bmp)
-                            main.post { if (iv.tag == p) { iv.minimumHeight = 0; iv.setImageBitmap(bmp) } }
+                            return iv
                         }
                     }
-                    return iv
                 }
+                body.addView(lv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                body.addView(label(t("${r.pageCount} pages", "${r.pageCount} صفحة"), 12f, Color.WHITE).apply {
+                    setPadding(dp(12), dp(4), dp(12), dp(4)); background = round(0x88000000.toInt(), 14)
+                }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(16) })
             }
         }
-        body.addView(lv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
-        body.addView(label(t("${r.pageCount} pages", "${r.pageCount} صفحة"), 12f, Color.WHITE).apply {
-            setPadding(dp(12), dp(4), dp(12), dp(4)); background = round(0x88000000.toInt(), 14)
-        }, FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL).apply { bottomMargin = dp(16) })
     }
 }

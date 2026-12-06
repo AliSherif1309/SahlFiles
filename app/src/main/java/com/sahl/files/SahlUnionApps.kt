@@ -138,15 +138,16 @@ object SahlUnionApps {
 
         Thread {
             val fallback = "https://github.com/AliSherif1309/${app.repo}/releases/latest"
+            var con: HttpURLConnection? = null
             val target = try {
-                val con = (URL("https://api.github.com/repos/AliSherif1309/${app.repo}/releases/latest").openConnection() as HttpURLConnection).apply {
+                con = (URL("https://api.github.com/repos/AliSherif1309/${app.repo}/releases/latest").openConnection() as HttpURLConnection).apply {
                     connectTimeout = 5000
                     readTimeout = 5000
                     setRequestProperty("User-Agent", "SahlUnion")
                     setRequestProperty("Accept", "application/vnd.github+json")
                 }
                 if (con.responseCode in 200..299) {
-                    val body = con.inputStream.bufferedReader().readText()
+                    val body = con.inputStream.bufferedReader().use { it.readText() }
                     val assets = JSONObject(body).optJSONArray("assets")
                     var apkUrl: String? = null
                     if (assets != null) {
@@ -163,6 +164,8 @@ object SahlUnionApps {
                 } else fallback
             } catch (_: Exception) {
                 fallback
+            } finally {
+                con?.disconnect()
             }
 
             Handler(Looper.getMainLooper()).post {

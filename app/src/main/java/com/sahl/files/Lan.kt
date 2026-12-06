@@ -112,12 +112,16 @@ object Lan {
 
     private fun postJson(url: String, body: JSONObject, timeout: Int = 5000): Pair<Int, String> {
         val con = connect(url, "POST", timeout)
-        con.doOutput = true; con.setRequestProperty("Content-Type", "application/json")
-        con.outputStream.use { it.write(body.toString().toByteArray()) }
-        val code = con.responseCode
-        val text = try { (if (code < 400) con.inputStream else con.errorStream)?.bufferedReader()?.readText() ?: "" } catch (_: Exception) { "" }
-        con.disconnect()
-        return code to text
+        return try {
+            con.doOutput = true; con.setRequestProperty("Content-Type", "application/json")
+            con.outputStream.use { it.write(body.toString().toByteArray()) }
+            val code = con.responseCode
+            val stream = try { if (code < 400) con.inputStream else con.errorStream } catch (_: Exception) { null }
+            val text = stream?.bufferedReader()?.use { it.readText() } ?: ""
+            code to text
+        } finally {
+            con.disconnect()
+        }
     }
 
     /** Asks a device at [ip] who it is (https first, like LocalSend, then http). */
@@ -245,8 +249,9 @@ object Lan {
         for ((i, it) in items.withIndex()) {
             val token = tokens.optString(ids[i]); if (token.isEmpty()) continue
             val url = peer.url("/api/localsend/v2/upload?sessionId=${enc(session)}&fileId=${enc(ids[i])}&token=${enc(token)}")
+            var con: HttpURLConnection? = null
             try {
-                val con = connect(url, "POST", 30_000)
+                con = connect(url, "POST", 30_000)
                 con.doOutput = true; con.setFixedLengthStreamingMode(it.size)
                 con.setRequestProperty("Content-Type", "application/octet-stream")
                 it.open().use { inp -> con.outputStream.use { o ->
@@ -254,10 +259,20 @@ object Lan {
                     while (true) { val n = inp.read(buf); if (n < 0) break; o.write(buf, 0, n); done += n; tick(it.name, done, total) }
                 } }
                 if (con.responseCode == 200) sent++
-                con.disconnect()
             } catch (_: Exception) {
-                try { connect(peer.url("/api/localsend/v2/cancel?sessionId=${enc(session)}"), "POST").apply { doOutput = true; outputStream.close(); responseCode } } catch (_: Exception) {}
+                var cancelCon: HttpURLConnection? = null
+                try {
+                    cancelCon = connect(peer.url("/api/localsend/v2/cancel?sessionId=${enc(session)}"), "POST")
+                    cancelCon.doOutput = true
+                    cancelCon.outputStream.use {}
+                    cancelCon.responseCode
+                } catch (_: Exception) {
+                } finally {
+                    cancelCon?.disconnect()
+                }
                 return t("Stopped after $sent of ${items.size} files", "توقف بعد $sent من ${items.size} ملف")
+            } finally {
+                con?.disconnect()
             }
         }
         return t("Sent $sent files to ${peer.alias} ✓", "تم إرسال $sent ملف إلى ${peer.alias} ✓")
@@ -272,8 +287,13 @@ object Lan {
             if (code == 200) {      // some versions still want the file itself
                 val j = JSONObject(body); val tok = j.optJSONObject("files")?.optString("t1").orEmpty()
                 if (tok.isNotEmpty()) {
-                    val con = connect(peer.url("/api/localsend/v2/upload?sessionId=${enc(j.getString("sessionId"))}&fileId=t1&token=${enc(tok)}"), "POST", 10_000)
-                    con.doOutput = true; con.outputStream.use { it.write(bytes) }; con.responseCode; con.disconnect()
+                    var con: HttpURLConnection? = null
+                    try {
+                        con = connect(peer.url("/api/localsend/v2/upload?sessionId=${enc(j.getString("sessionId"))}&fileId=t1&token=${enc(tok)}"), "POST", 10_000)
+                        con.doOutput = true; con.outputStream.use { it.write(bytes) }; con.responseCode
+                    } finally {
+                        con?.disconnect()
+                    }
                 }
             }
             if (code == 200 || code == 204) t("Message sent ✓", "تم إرسال الرسالة ✓") else t("Not delivered ($code)", "لم تُسلَّم ($code)")
@@ -351,12 +371,13 @@ object Lan {
             return Req(p[0], path, q, h, body)
         }
 
-        private fun reply(o: OutputStream, code: Int, type: String = "application/json", body: ByteArray = ByteArray(0)) {
+        private fun reply(o: OutputStream, code: Int, type: String = "application/json", body: ByteArray = ByteArray(0), cors: Boolean = false) {
             val status = mapOf(200 to "OK", 204 to "No Content", 400 to "Bad Request", 401 to "Unauthorized", 403 to "Forbidden", 404 to "Not Found", 409 to "Conflict", 429 to "Too Many Requests", 500 to "Error")[code] ?: "OK"
-            o.write("HTTP/1.1 $code $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\n\r\n".toByteArray())
+            val corsHdr = if (cors) "Access-Control-Allow-Origin: *\r\n" else ""
+            o.write("HTTP/1.1 $code $status\r\nContent-Type: $type\r\nContent-Length: ${body.size}\r\nConnection: close\r\n$corsHdr\r\n".toByteArray())
             o.write(body); o.flush()
         }
-        private fun json(o: OutputStream, code: Int, j: JSONObject) = reply(o, code, "application/json", j.toString().toByteArray())
+        private fun json(o: OutputStream, code: Int, j: JSONObject, cors: Boolean = false) = reply(o, code, "application/json", j.toString().toByteArray(), cors)
 
         private fun handle(sock: Socket) {
             try {
@@ -365,14 +386,23 @@ object Lan {
                 val r = parse(inp) ?: return
                 val ip = sock.inetAddress.hostAddress ?: ""
                 when {
-                    r.path.endsWith("/info") && r.path.startsWith("/api/localsend") -> json(out, 200, info(c))
+                    r.path.endsWith("/info") && r.path.startsWith("/api/localsend") -> json(out, 200, info(c), cors = true)
                     r.path == "/api/localsend/v2/register" || r.path == "/api/localsend/v1/register" -> {
                         try { addPeer(c, JSONObject(r.body.readBytes().toString(Charsets.UTF_8)), ip) } catch (_: Exception) {}
-                        json(out, 200, info(c))
+                        json(out, 200, info(c), cors = true)
                     }
                     r.path == "/api/localsend/v2/prepare-upload" -> prepare(r, out, ip)
                     r.path == "/api/localsend/v2/upload" -> upload(r, out)
-                    r.path == "/api/localsend/v2/cancel" -> { session = null; reply(out, 200) }
+                    r.path == "/api/localsend/v2/cancel" -> {
+                        val sid = r.q["sessionId"]
+                        val cur = session
+                        if (cur != null && sid != null && cur.id == sid) {
+                            session = null
+                            reply(out, 200, cors = true)
+                        } else {
+                            reply(out, 403, cors = true)
+                        }
+                    }
                     r.path == "/" || r.path == "/index.html" -> reply(out, 200, "text/html; charset=utf-8", WebPage.html(alias(c)).toByteArray())
                     r.path == "/web/list" -> webList(r, out)
                     r.path == "/web/dl" -> webDownload(r, out)
@@ -386,8 +416,17 @@ object Lan {
                     r.path == "/fs/zipsel" -> fsZipSel(r, out)
                     r.path == "/fs/put" -> fsPut(r, out)
                     r.path == "/fs/mkdir" -> fsOp(r, out) { d, _ -> File(d, Fs.cleanName(r.q["n"] ?: "")).let { it.exists() || it.mkdirs() } }
-                    r.path == "/fs/rename" -> fsOp(r, out) { f, _ -> val to = File(f.parentFile, Fs.cleanName(r.q["n"] ?: "")); !to.exists() && f.renameTo(to) }
-                    r.path == "/fs/delete" -> fsOp(r, out) { f, base -> f.absolutePath != base.absolutePath && Trash.put(f) }
+                    r.path == "/fs/rename" -> fsOp(r, out) { f, _ ->
+                        val to = File(f.parentFile, Fs.cleanName(r.q["n"] ?: ""))
+                        val renamed = !to.exists() && f.renameTo(to)
+                        if (renamed) Fs.notifyMediaChanged(c, listOf(f, to))
+                        renamed
+                    }
+                    r.path == "/fs/delete" -> fsOp(r, out) { f, base ->
+                        val deleted = f.absolutePath != base.absolutePath && Trash.put(f)
+                        if (deleted) Fs.notifyMediaChanged(c, listOf(f))
+                        deleted
+                    }
                     else -> reply(out, 404)
                 }
             } catch (_: Exception) {
@@ -397,7 +436,7 @@ object Lan {
         // ---- LocalSend
         private fun prepare(r: Req, out: OutputStream, ip: String) {
             session?.let { if (System.currentTimeMillis() - it.last > 5 * 60_000) session = null }   // forget a stalled sender
-            if (session != null) { json(out, 409, JSONObject().put("message", "busy")); return }
+            if (session != null) { json(out, 409, JSONObject().put("message", "busy"), cors = true); return }
             val j = JSONObject(r.body.readBytes().toString(Charsets.UTF_8))
             val inf = j.optJSONObject("info") ?: JSONObject(); val from = inf.optString("alias", ip)
             addPeer(c, inf, ip)
@@ -405,27 +444,27 @@ object Lan {
             val metas = fj.keys().asSequence().map { fj.getJSONObject(it) }.toList()
             // a text message: show it, nothing to upload
             if (metas.size == 1 && metas[0].has("preview") && metas[0].optString("fileType").startsWith("text")) {
-                ev.message(from, metas[0].optString("preview")); reply(out, 204); return
+                ev.message(from, metas[0].optString("preview")); reply(out, 204, cors = true); return
             }
             val total = metas.sumOf { it.optLong("size") }
             val req = Request(from, metas.map { it.optString("fileName") }, total, null)
             ev.ask(req)
-            if (!req.latch.await(90, TimeUnit.SECONDS) || !req.accepted) { json(out, 403, JSONObject().put("message", "declined")); return }
+            if (!req.latch.await(90, TimeUnit.SECONDS) || !req.accepted) { json(out, 403, JSONObject().put("message", "declined"), cors = true); return }
             val tokens = JSONObject(); val map = HashMap<String, Pair<String, String>>()
             for (m in metas) { val tok = UUID.randomUUID().toString(); map[m.getString("id")] = m.optString("fileName", "file") to tok; tokens.put(m.getString("id"), tok) }
             val s = Session(UUID.randomUUID().toString(), from, map, total); session = s
-            json(out, 200, JSONObject().put("sessionId", s.id).put("files", tokens))
+            json(out, 200, JSONObject().put("sessionId", s.id).put("files", tokens), cors = true)
         }
 
         private fun upload(r: Req, out: OutputStream) {
             val s = session
             val f = s?.files?.get(r.q["fileId"])
-            if (s == null || s.id != r.q["sessionId"] || f == null || f.second != r.q["token"]) { json(out, 403, JSONObject().put("message", "invalid")); return }
+            if (s == null || s.id != r.q["sessionId"] || f == null || f.second != r.q["token"]) { json(out, 403, JSONObject().put("message", "invalid"), cors = true); return }
             val target = save(f.first, r.body) { n -> s.done += n; s.last = System.currentTimeMillis(); ev.progress(f.first, s.done, s.total) }
-            if (target == null) { reply(out, 500); return }
+            if (target == null) { reply(out, 500, cors = true); return }
             s.count++; s.left--
             ev.received(target)
-            reply(out, 200)
+            reply(out, 200, cors = true)
             if (s.left <= 0) { session = null; ev.finished(s.count, s.from) }
         }
 
@@ -470,11 +509,31 @@ object Lan {
             val f = resolve(r.q["p"])?.takeIf { it.isFile } ?: run { reply(out, 404); return }
             val len = f.length(); var start = 0L; var end = len - 1
             val range = r.headers["range"]
+            var rangeValid = false
             if (range != null && range.startsWith("bytes=")) {
-                val (a, b) = range.removePrefix("bytes=").substringBefore(',').split('-').let { it[0] to it.getOrElse(1) { "" } }
-                if (a.isEmpty()) { start = (len - (b.toLongOrNull() ?: 0)).coerceAtLeast(0) } else { start = a.toLongOrNull() ?: 0; if (b.isNotEmpty()) end = minOf(b.toLong(), len - 1) }
+                val spec = range.removePrefix("bytes=").substringBefore(',').trim()
+                val dash = spec.indexOf('-')
+                if (dash >= 0) {
+                    val a = spec.substring(0, dash).trim()
+                    val b = spec.substring(dash + 1).trim()
+                    if (a.isEmpty()) {
+                        val suffix = b.toLongOrNull()
+                        if (suffix != null && suffix > 0) {
+                            start = (len - suffix).coerceAtLeast(0L)
+                            rangeValid = true
+                        }
+                    } else {
+                        val s = a.toLongOrNull()
+                        val e = if (b.isEmpty()) len - 1 else b.toLongOrNull()
+                        if (s != null && e != null && s >= 0 && s <= e && s < len) {
+                            start = s
+                            end = minOf(e, len - 1)
+                            rangeValid = true
+                        }
+                    }
+                }
             }
-            val partial = range != null && start <= end
+            val partial = rangeValid && len > 0 && start <= end
             val name = java.net.URLEncoder.encode(f.name, "UTF-8").replace("+", "%20")
             val disp = if (r.q["dl"] == "1") "attachment" else "inline"
             out.write(("HTTP/1.1 ${if (partial) "206 Partial Content" else "200 OK"}\r\nContent-Type: ${Fs.mime(f)}\r\n" +
@@ -495,8 +554,14 @@ object Lan {
                 if (Fs.isVideo(f)) android.media.ThumbnailUtils.createVideoThumbnail(f, android.util.Size(240, 240), null)
                 else android.media.ThumbnailUtils.createImageThumbnail(f, android.util.Size(240, 240), null)
             } catch (_: Exception) { null } ?: run { reply(out, 404); return }
-            val bo = java.io.ByteArrayOutputStream(); bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bo)
-            reply(out, 200, "image/jpeg", bo.toByteArray())
+            val bytes = try {
+                val bo = java.io.ByteArrayOutputStream()
+                bmp.compress(android.graphics.Bitmap.CompressFormat.JPEG, 80, bo)
+                bo.toByteArray()
+            } finally {
+                bmp.recycle()
+            }
+            reply(out, 200, "image/jpeg", bytes)
         }
 
         /** A folder as a zip, made on the fly. */
@@ -505,13 +570,20 @@ object Lan {
             val d = resolve(r.q["p"])?.takeIf { it.isDirectory } ?: run { reply(out, 404); return }
             val name = java.net.URLEncoder.encode((if (d.name.isEmpty()) "files" else d.name) + ".zip", "UTF-8").replace("+", "%20")
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename*=UTF-8''$name\r\nConnection: close\r\n\r\n").toByteArray())
+            val visited = HashSet<String>()
             java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(out, 256 * 1024), Charsets.UTF_8).use { z ->
                 val baseLen = d.absolutePath.length + 1; val buf = ByteArray(256 * 1024)
-                d.walkTopDown().filter { it.isFile }.forEach { f ->
-                    z.putNextEntry(java.util.zip.ZipEntry(f.absolutePath.substring(baseLen)).apply { time = f.lastModified() })
-                    f.inputStream().use { i -> while (true) { val n = i.read(buf); if (n < 0) break; z.write(buf, 0, n) } }
-                    z.closeEntry()
-                }
+                d.walkTopDown()
+                    .onEnter { dir ->
+                        if (Fs.isSymlink(dir)) false
+                        else visited.add(try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath })
+                    }
+                    .filter { it.isFile && !Fs.isSymlink(it) }
+                    .forEach { f ->
+                        z.putNextEntry(java.util.zip.ZipEntry(f.absolutePath.substring(baseLen)).apply { time = f.lastModified() })
+                        f.inputStream().use { i -> while (true) { val n = i.read(buf); if (n < 0) break; z.write(buf, 0, n) } }
+                        z.closeEntry()
+                    }
             }
         }
 
@@ -539,17 +611,26 @@ object Lan {
             if (!codeOk(r, out)) return
             val d = resolve(r.q["p"])?.takeIf { it.isDirectory } ?: run { reply(out, 404); return }
             val names = try { org.json.JSONArray(r.q["names"] ?: "[]").let { a -> (0 until a.length()).map { a.getString(it) } } } catch (_: Exception) { emptyList() }
-            val picked = names.mapNotNull { n -> File(d, n).takeIf { it.exists() && it.parentFile?.absolutePath == d.absolutePath } }
+            val picked = names.mapNotNull { n -> File(d, n).takeIf { it.exists() && !Fs.isSymlink(it) && it.parentFile?.absolutePath == d.absolutePath } }
             if (picked.isEmpty()) { reply(out, 404); return }
             val zipName = java.net.URLEncoder.encode((if (d.name.isEmpty()) "files" else d.name) + " (${picked.size}).zip", "UTF-8").replace("+", "%20")
             out.write(("HTTP/1.1 200 OK\r\nContent-Type: application/zip\r\nContent-Disposition: attachment; filename*=UTF-8''$zipName\r\nConnection: close\r\n\r\n").toByteArray())
+            val visited = HashSet<String>()
             java.util.zip.ZipOutputStream(java.io.BufferedOutputStream(out, 256 * 1024), Charsets.UTF_8).use { z ->
                 val baseLen = d.absolutePath.length + 1; val buf = ByteArray(256 * 1024)
-                picked.forEach { top -> top.walkTopDown().filter { it.isFile }.forEach { f ->
-                    z.putNextEntry(java.util.zip.ZipEntry(f.absolutePath.substring(baseLen)).apply { time = f.lastModified() })
-                    f.inputStream().use { i -> while (true) { val n = i.read(buf); if (n < 0) break; z.write(buf, 0, n) } }
-                    z.closeEntry()
-                } }
+                picked.forEach { top ->
+                    top.walkTopDown()
+                        .onEnter { dir ->
+                            if (Fs.isSymlink(dir)) false
+                            else visited.add(try { dir.canonicalPath } catch (_: Exception) { dir.absolutePath })
+                        }
+                        .filter { it.isFile && !Fs.isSymlink(it) }
+                        .forEach { f ->
+                            z.putNextEntry(java.util.zip.ZipEntry(f.absolutePath.substring(baseLen)).apply { time = f.lastModified() })
+                            f.inputStream().use { i -> while (true) { val n = i.read(buf); if (n < 0) break; z.write(buf, 0, n) } }
+                            z.closeEntry()
+                        }
+                }
             }
         }
 

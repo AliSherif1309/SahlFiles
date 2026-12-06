@@ -10,6 +10,7 @@ import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
@@ -25,6 +26,7 @@ import com.google.zxing.qrcode.QRCodeWriter
 import java.io.File
 import java.text.DateFormat
 import java.util.Date
+import java.util.concurrent.Executors
 
 /**
  * Sahl Share — replaces LocalSend. Sends to / receives from LocalSend on any device,
@@ -32,9 +34,11 @@ import java.util.Date
  */
 class ShareActivity : Activity(), Lan.Events {
     private val main = Handler(Looper.getMainLooper())
+    private val bg = Executors.newSingleThreadExecutor()
     private val prefs by lazy { getSharedPreferences("share", 0) }
     private var items: List<Lan.Item> = emptyList()
     private var text: String? = null
+    private var lastQrUrl: String? = null
 
     private lateinit var meTv: TextView
     private lateinit var webTv: TextView
@@ -50,9 +54,10 @@ class ShareActivity : Activity(), Lan.Events {
         super.onCreate(b)
         C.init(this)
         if (intent.getBooleanExtra("stop", false)) { ShareService.stop(this); finish(); return }
-        take(intent)
         build()
-        if (checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
+        take(intent)
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED)
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1)
         ShareService.start(this)
     }
@@ -60,7 +65,7 @@ class ShareActivity : Activity(), Lan.Events {
     override fun onNewIntent(i: Intent) {
         super.onNewIntent(i)
         if (i.getBooleanExtra("stop", false)) { ShareService.stop(this); finish(); return }
-        take(i); refreshSend()
+        take(i)
     }
 
     override fun onResume() {
@@ -80,21 +85,50 @@ class ShareActivity : Activity(), Lan.Events {
 
     override fun onDestroy() {
         super.onDestroy()
+        bg.shutdownNow()
         if (!isChangingConfigurations && !prefs.getBoolean("background", false) && ShareService.waiting.isEmpty()) ShareService.stop(this)
     }
 
     /** Files handed over by Sahl Files (paths) or by any app's Share menu (streams / text). */
     private fun take(i: Intent) {
-        i.getStringArrayListExtra("paths")?.let { items = Lan.fileItems(it); text = null; return }
+        val paths = i.getStringArrayListExtra("paths")
+        if (paths != null) {
+            text = null
+            bg.execute {
+                val loaded = Lan.fileItems(paths)
+                main.post {
+                    if (!isFinishing) {
+                        items = loaded
+                        text = null
+                        refreshSend()
+                    }
+                }
+            }
+            return
+        }
         val uris = ArrayList<Uri>()
         when (i.action) {
             Intent.ACTION_SEND -> {
                 i.getParcelableExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.add(it) }
-                if (uris.isEmpty()) i.getStringExtra(Intent.EXTRA_TEXT)?.let { text = it; items = emptyList(); return }
+                if (uris.isEmpty()) i.getStringExtra(Intent.EXTRA_TEXT)?.let {
+                    text = it; items = emptyList(); refreshSend(); return
+                }
             }
             Intent.ACTION_SEND_MULTIPLE -> i.getParcelableArrayListExtra<Uri>(Intent.EXTRA_STREAM)?.let { uris.addAll(it) }
         }
-        if (uris.isNotEmpty()) { items = uris.mapNotNull { Lan.uriItem(this, it) }; text = null }
+        if (uris.isNotEmpty()) {
+            val appCtx = applicationContext
+            bg.execute {
+                val loaded = uris.mapNotNull { Lan.uriItem(appCtx, it) }
+                main.post {
+                    if (!isFinishing) {
+                        items = loaded
+                        text = null
+                        refreshSend()
+                    }
+                }
+            }
+        }
     }
 
     // ---------------------------------------------------------------- layout
@@ -226,9 +260,25 @@ class ShareActivity : Activity(), Lan.Events {
         webTv.text = if (ip == "?") "—" else "http://$ip:${Lan.PORT}\n" + t("Code: ", "الرمز: ") + code
         if (ip != "?" && code != "…") {
             val url = "http://$ip:${Lan.PORT}/?c=$code"
-            qrIv.setImageBitmap(makeQr(url, dp(140)))
-            qrIv.gone(false)
+            if (url != lastQrUrl) {
+                lastQrUrl = url
+                val sz = dp(140)
+                bg.execute {
+                    val bmp = makeQr(url, sz)
+                    main.post {
+                        if (!isFinishing && lastQrUrl == url) {
+                            if (bmp != null) {
+                                qrIv.setImageBitmap(bmp)
+                                qrIv.gone(false)
+                            } else {
+                                qrIv.gone(true)
+                            }
+                        }
+                    }
+                }
+            }
         } else {
+            lastQrUrl = null
             qrIv.gone(true)
         }
     }

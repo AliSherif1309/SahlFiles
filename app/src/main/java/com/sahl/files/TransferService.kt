@@ -30,7 +30,7 @@ class TransferService : Service() {
         val title: String,
         val src: List<File>,
         val dst: File,
-        val totalBytes: Long,
+        @Volatile var totalBytes: Long,
         val only: Set<String>? = null,
         val password: String? = null,
         val conflictMap: Map<String, ConflictAction> = emptyMap(),
@@ -60,6 +60,7 @@ class TransferService : Service() {
         @Volatile var listener: ((Status?) -> Unit)? = null
         @Volatile var onFinished: ((Kind, File, Boolean, String) -> Unit)? = null
 
+        private val queueLock = Any()
         private val queue = ConcurrentLinkedQueue<Job>()
         private val pending = AtomicInteger(0)
         @Volatile private var inst: TransferService? = null
@@ -72,10 +73,9 @@ class TransferService : Service() {
             conflictMap: Map<String, ConflictAction> = emptyMap(),
             defaultConflict: ConflictAction = ConflictAction.KEEP_BOTH
         ) {
-            val total = src.sumOf { Fs.sizeOf(it) }.coerceAtLeast(1L)
             val title = if (move) t("Moving ${src.size} items", "نقل ${src.size} عنصر")
                         else t("Copying ${src.size} items", "نسخ ${src.size} عنصر")
-            enqueue(c, Job(UUID.randomUUID().toString(), if (move) Kind.MOVE else Kind.COPY, title, src, dstDir, total, conflictMap = conflictMap, defaultConflict = defaultConflict))
+            enqueue(c, Job(UUID.randomUUID().toString(), if (move) Kind.MOVE else Kind.COPY, title, src, dstDir, 0L, conflictMap = conflictMap, defaultConflict = defaultConflict))
         }
 
         fun enqueueExtract(c: Context, archive: File, dest: File, only: Set<String>? = null, password: String? = null, totalBytes: Long = 0L) {
@@ -84,13 +84,14 @@ class TransferService : Service() {
         }
 
         fun enqueueCompress(c: Context, src: List<File>, target: File, password: String? = null) {
-            val total = src.sumOf { Fs.sizeOf(it) }.coerceAtLeast(1L)
-            enqueue(c, Job(UUID.randomUUID().toString(), Kind.COMPRESS, t("Compressing ${target.name}", "ضغط ${target.name}"), src, target, total, password = password))
+            enqueue(c, Job(UUID.randomUUID().toString(), Kind.COMPRESS, t("Compressing ${target.name}", "ضغط ${target.name}"), src, target, 0L, password = password))
         }
 
         private fun enqueue(c: Context, job: Job) {
-            queue.add(job)
-            pending.incrementAndGet()
+            synchronized(queueLock) {
+                queue.add(job)
+                pending.incrementAndGet()
+            }
             c.startForegroundService(Intent(c, TransferService::class.java))
         }
 
@@ -114,7 +115,8 @@ class TransferService : Service() {
     private val pauseLock = Object()
     @Volatile private var paused = false
     @Volatile private var cancelled = false
-    @Volatile private var running = false
+    private var running = false
+    private var latestStartId = -1
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -129,6 +131,9 @@ class TransferService : Service() {
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
+        synchronized(queueLock) {
+            latestStartId = startId
+        }
         when (intent?.action) {
             ACTION_PAUSE -> {
                 synchronized(pauseLock) {
@@ -152,6 +157,16 @@ class TransferService : Service() {
         return START_NOT_STICKY
     }
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        cancelled = true
+        synchronized(pauseLock) {
+            paused = false
+            pauseLock.notifyAll()
+        }
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         inst = null
         cancelled = true
@@ -171,20 +186,33 @@ class TransferService : Service() {
     }
 
     private fun drainQueue() {
-        if (running) return
-        running = true
+        synchronized(queueLock) {
+            if (running) return
+            running = true
+        }
         worker.execute {
             while (true) {
-                val job = queue.poll() ?: break
+                val job = synchronized(queueLock) {
+                    val next = queue.poll()
+                    if (next == null) {
+                        running = false
+                        val sid = latestStartId
+                        currentStatus = null
+                        main.post {
+                            listener?.invoke(null)
+                            synchronized(queueLock) {
+                                if (!running && queue.isEmpty()) {
+                                    stopForeground(STOP_FOREGROUND_REMOVE)
+                                    stopSelf(sid)
+                                }
+                            }
+                        }
+                        return@execute
+                    }
+                    next
+                }
                 runJob(job)
                 pending.decrementAndGet()
-            }
-            running = false
-            currentStatus = null
-            main.post {
-                listener?.invoke(null)
-                stopForeground(STOP_FOREGROUND_REMOVE)
-                stopSelf()
             }
         }
     }
@@ -208,8 +236,9 @@ class TransferService : Service() {
                 lastSampleTime = now
                 lastSampleBytes = doneBytes
             }
-            val eta = if (speedBps > 0 && job.totalBytes > doneBytes) (job.totalBytes - doneBytes) / speedBps else -1L
-            val st = Status(true, job.title, fileName, doneBytes, job.totalBytes, if (paused) 0L else speedBps, eta, paused, pending.get())
+            val total = job.totalBytes
+            val eta = if (speedBps > 0 && total > doneBytes) (total - doneBytes) / speedBps else -1L
+            val st = Status(true, job.title, fileName, doneBytes, total, if (paused) 0L else speedBps, eta, paused, pending.get())
             if (force || now - lastNoteTime >= 450) {
                 lastNoteTime = now
                 publish(st, forceNote = true)
@@ -219,6 +248,10 @@ class TransferService : Service() {
         }
 
         updateProgress("", 0L, force = true)
+        if (job.totalBytes <= 0L && (job.kind == Kind.COPY || job.kind == Kind.MOVE || job.kind == Kind.COMPRESS)) {
+            job.totalBytes = job.src.sumOf { Fs.sizeOf(it) }.coerceAtLeast(1L)
+            updateProgress("", 0L, force = true)
+        }
 
         val ok: Boolean
         var msg = ""
@@ -232,6 +265,12 @@ class TransferService : Service() {
                     waitIfPaused = { waitIfPaused() },
                     conflictResolver = { srcFile, _ -> job.conflictMap[srcFile.name] ?: job.defaultConflict }
                 ) { name, done -> updateProgress(name, done) }
+                val scanned = ArrayList<File>()
+                job.src.forEach { s ->
+                    if (job.kind == Kind.MOVE) scanned.add(s)
+                    scanned.add(File(job.dst, s.name))
+                }
+                Fs.notifyMediaChanged(this, scanned)
                 msg = when {
                     cancelled -> t("Transfer cancelled", "تم إلغاء النقل")
                     !ok -> t("Some items could not be transferred", "تعذّر نقل بعض العناصر")
@@ -253,6 +292,7 @@ class TransferService : Service() {
                     ) { name, done -> updateProgress(name, done) }
                 } catch (_: Exception) { count = -1 }
                 ok = count >= 0 && !cancelled
+                if (count > 0) Fs.notifyMediaChanged(this, listOf(job.dst))
                 msg = when {
                     cancelled -> t("Extraction cancelled", "تم إلغاء الفك")
                     ok -> t("Extracted $count files ✓", "تم فك $count ملف ✓")
@@ -274,6 +314,7 @@ class TransferService : Service() {
                     false
                 }
                 if (cancelled) job.dst.delete()
+                if (ok) Fs.notifyMediaChanged(this, listOf(job.dst))
                 msg = when {
                     cancelled -> t("Compression cancelled", "تم إلغاء الضغط")
                     ok -> t("Created ${job.dst.name} · ${job.dst.length().human()}", "تم إنشاء ${job.dst.name} · ${job.dst.length().human()}")

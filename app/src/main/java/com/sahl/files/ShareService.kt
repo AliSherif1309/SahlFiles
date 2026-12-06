@@ -52,6 +52,11 @@ class ShareService : Service(), Lan.Events {
 
     override fun onStartCommand(i: Intent?, flags: Int, id: Int) = START_NOT_STICKY
 
+    override fun onTimeout(startId: Int, fgsType: Int) {
+        stopForeground(STOP_FOREGROUND_REMOVE)
+        stopSelf(startId)
+    }
+
     override fun onDestroy() {
         inst = null
         waiting.forEach { it.answer(false) }; waiting.clear()
@@ -105,7 +110,11 @@ class ShareService : Service(), Lan.Events {
     }
 
     @Volatile private var last: File? = null
-    override fun received(f: File) { last = f; ui?.received(f) }
+    override fun received(f: File) {
+        last = f
+        Fs.notifyMediaChanged(this, listOf(f))
+        ui?.received(f)
+    }
 
     override fun finished(count: Int, from: String) {
         val l = last
