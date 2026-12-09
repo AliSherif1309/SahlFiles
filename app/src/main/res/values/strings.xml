@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">Sahl Files</string>
     <string name="share_label">Sahl Share</string>
+    <string name="union_short_label">Files</string>
+    <string name="union_title">Sahl Union</string>
+    <string name="union_description">More apps from the Sahl family</string>
 </resources>

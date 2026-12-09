@@ -125,7 +125,7 @@ class SettingsActivity : Activity() {
         content.addView(buildAboutCard(), lp().margins(this, b = 14))
 
         // 5. Sahl Suite Strip
-        content.addView(sectionHeader(t("Sahl Apps", "تطبيقات سهل"), C.GOLD))
+        content.addView(sectionHeader(getString(R.string.union_title), C.GOLD))
         content.addView(buildSuiteCard(), lp().margins(this, b = 12))
 
         val scroll = ScrollView(this).apply {
@@ -369,7 +369,7 @@ class SettingsActivity : Activity() {
         val card = cardBox()
         card.addView(
             label(
-                t("More privacy-first apps from the Sahl family", "المزيد من تطبيقات سهل التي تحترم خصوصيتك"),
+                getString(R.string.union_description),
                 12f,
                 C.SUB
             ).apply { setPadding(0, 0, 0, dp(4)) }

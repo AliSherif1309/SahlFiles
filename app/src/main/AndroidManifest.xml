@@ -19,6 +19,10 @@
         android:protectionLevel="signature" />
 
     <queries>
+        <intent><action android:name="com.sahl.action.UNION_APP" /></intent>
+        <package android:name="com.sahl.tasks" />
+        <package android:name="com.sahl.voice" />
+        <package android:name="com.sahl.sync" />
         <package android:name="com.sahl.phone" />
         <package android:name="com.sahl.contacts" />
         <package android:name="com.sahl.messages" />
@@ -49,6 +53,12 @@
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
+            <intent-filter>
+                <action android:name="com.sahl.action.UNION_APP" />
+                <category android:name="android.intent.category.DEFAULT" />
+            </intent-filter>
+            <meta-data android:name="com.sahl.union.short_label" android:resource="@string/union_short_label" />
+            <meta-data android:name="com.sahl.union.order" android:value="100" />
         </activity>
 
         <activity android:name=".ViewerActivity" android:exported="true" android:permission="com.sahl.permission.UNION"
