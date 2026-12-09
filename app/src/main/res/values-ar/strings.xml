@@ -1,4 +1,7 @@
 <resources>
     <string name="app_name">سهل للملفات</string>
     <string name="share_label">سهل للمشاركة</string>
+    <string name="union_short_label">الملفات</string>
+    <string name="union_title">اتحاد سهل</string>
+    <string name="union_description">المزيد من تطبيقات سهل</string>
 </resources>
