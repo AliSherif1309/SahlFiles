@@ -14,8 +14,6 @@ class ArabicStringsQualityTest {
         val factory = DocumentBuilderFactory.newInstance().apply {
             setFeature(XMLConstants.FEATURE_SECURE_PROCESSING, true)
             setFeature("http://apache.org/xml/features/disallow-doctype-decl", true)
-            setAttribute(XMLConstants.ACCESS_EXTERNAL_DTD, "")
-            setAttribute(XMLConstants.ACCESS_EXTERNAL_SCHEMA, "")
         }
         val nodes = factory.newDocumentBuilder().parse(File(base, "$locale/strings.xml"))
             .getElementsByTagName("string")
