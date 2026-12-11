@@ -46,7 +46,8 @@ class TransferService : Service() {
         val speedBps: Long,
         val etaSec: Long,
         val paused: Boolean,
-        val queueSize: Int
+        val queueSize: Int,
+        val kind: Kind? = null
     )
 
     companion object {
@@ -144,7 +145,7 @@ class TransferService : Service() {
                     if (!paused) pauseLock.notifyAll()
                 }
                 currentStatus?.let { s ->
-                    val upd = Status(s.active, s.title, s.fileName, s.done, s.total, if (paused) 0L else s.speedBps, s.etaSec, paused, s.queueSize)
+                    val upd = Status(s.active, s.title, s.fileName, s.done, s.total, if (paused) 0L else s.speedBps, s.etaSec, paused, s.queueSize, s.kind)
                     publish(upd, forceNote = true)
                 }
             }
@@ -241,7 +242,7 @@ class TransferService : Service() {
             }
             val total = job.totalBytes
             val eta = if (speedBps > 0 && total > doneBytes) (total - doneBytes) / speedBps else -1L
-            val st = Status(true, job.title, fileName, doneBytes, total, if (paused) 0L else speedBps, eta, paused, pending.get())
+            val st = Status(true, job.title, fileName, doneBytes, total, if (paused) 0L else speedBps, eta, paused, pending.get(), job.kind)
             if (force || now - lastNoteTime >= 450) {
                 lastNoteTime = now
                 publish(st, forceNote = true)
@@ -337,11 +338,24 @@ class TransferService : Service() {
                 .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
+        val doneBadge = when {
+            ok -> t("DONE", "مكتمل")
+            cancelled -> t("CANCELLED", "ملغى")
+            else -> t("FAILED", "فشل")
+        }
+        val doneTone = if (ok) SahlNotifCard.Tone.MINT else SahlNotifCard.Tone.CORAL
+        val doneSpec = SahlNotifCard.Spec(
+            badge = doneBadge,
+            tone = doneTone,
+            title = job.title,
+            subtitle = msg,
+            panelPrimary = msg,
+            panelPrimaryColor = if (ok) SahlNotifCard.COLOR_MINT else SahlNotifCard.COLOR_CORAL,
+            panelSecondary = destForNav.name.ifEmpty { destForNav.absolutePath }
+        )
         nm.notify(
             102,
-            SahlNotif.apply(this, Notification.Builder(this, CH_DONE))
-                .setContentTitle(job.title)
-                .setContentText(msg)
+            SahlNotifCard.apply(this, Notification.Builder(this, CH_DONE), doneSpec)
                 .setAutoCancel(true)
                 .setContentIntent(openPi)
                 .build()
@@ -357,11 +371,22 @@ class TransferService : Service() {
                            else if (st.speedBps > 0) formatSpeedEta(st.speedBps, st.etaSec)
                            else "${st.done.human()} / ${st.total.human()}"
             val text = if (st.fileName.isNotEmpty()) "${st.fileName} · $speedStr" else speedStr
-            getSystemService(NotificationManager::class.java).notify(NOTIF_ID, buildNote(st.title, text, pct, st.paused))
+            getSystemService(NotificationManager::class.java).notify(
+                NOTIF_ID,
+                buildNote(st.title, text, pct, st.paused, st.kind, st.fileName, speedStr)
+            )
         }
     }
 
-    private fun buildNote(title: String, text: String, pct: Int, isPaused: Boolean): Notification {
+    private fun buildNote(
+        title: String,
+        text: String,
+        pct: Int,
+        isPaused: Boolean,
+        kind: Kind? = null,
+        fileName: String = "",
+        detail: String = ""
+    ): Notification {
         val openPi = PendingIntent.getActivity(
             this, 100,
             Intent(this, MainActivity::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP),
@@ -377,12 +402,36 @@ class TransferService : Service() {
             Intent(this, TransferService::class.java).setAction(ACTION_CANCEL),
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        return SahlNotif.apply(this, Notification.Builder(this, CH))
-            .setContentTitle(title)
-            .setContentText(text)
+        val indeterminate = pct == 0 && text.isEmpty()
+        val badge = when {
+            isPaused -> t("PAUSED", "متوقف مؤقتًا")
+            kind == Kind.COPY -> t("COPYING", "نسخ")
+            kind == Kind.MOVE -> t("MOVING", "نقل")
+            kind == Kind.EXTRACT -> t("EXTRACTING", "فك ضغط")
+            kind == Kind.COMPRESS -> t("COMPRESSING", "ضغط")
+            else -> t("TRANSFER", "نقل")
+        }
+        val subtitle = text.ifEmpty { t("Preparing…", "جارٍ التجهيز…") }
+        val panelPrimary = when {
+            fileName.isNotEmpty() -> fileName
+            detail.isNotEmpty() -> detail
+            else -> subtitle
+        }
+        val panelSecondary = if (fileName.isNotEmpty() && detail.isNotEmpty()) detail else null
+        val spec = SahlNotifCard.Spec(
+            badge = badge,
+            tone = SahlNotifCard.Tone.GOLD,
+            title = title,
+            subtitle = subtitle,
+            trailingValue = if (indeterminate) null else "$pct%",
+            panelPrimary = panelPrimary,
+            panelSecondary = panelSecondary,
+            progress = pct,
+            indeterminate = indeterminate
+        )
+        return SahlNotifCard.apply(this, Notification.Builder(this, CH), spec)
             .setOngoing(true)
             .setOnlyAlertOnce(true)
-            .setProgress(100, pct, pct == 0 && text.isEmpty())
             .setContentIntent(openPi)
             .addAction(Notification.Action.Builder(null, if (isPaused) t("Resume", "استئناف") else t("Pause", "إيقاف مؤقت"), pausePi).build())
             .addAction(Notification.Action.Builder(null, t("Cancel", "إلغاء"), cancelPi).build())
