@@ -69,21 +69,65 @@ class ShareService : Service(), Lan.Events {
         Intent(this, target).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP).also(extra),
         PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE)
 
-    private fun note(title: String, text: String, progress: Int = -1): Notification =
-        SahlNotif.apply(this, Notification.Builder(this, CH))
-            .setContentTitle(title).setContentText(text).setOngoing(true).setOnlyAlertOnce(true)
+    private fun note(title: String, text: String, progress: Int = -1): Notification {
+        val spec = if (progress >= 0) {
+            val pct = progress.coerceIn(0, 100)
+            SahlNotifCard.Spec(
+                badge = t("RECEIVING", "استلام"),
+                tone = SahlNotifCard.Tone.GOLD,
+                title = title,
+                subtitle = text,
+                trailingValue = "$pct%",
+                panelPrimary = text,
+                panelSecondary = t("Saving to Download/Sahl Files", "جارٍ الحفظ في التنزيلات/Sahl Files"),
+                progress = pct
+            )
+        } else {
+            val lanUrl = if (text.isNotBlank() && text != "?") "http://$text:${Lan.PORT}"
+                else t("Waiting for Wi-Fi…", "بانتظار الواي فاي…")
+            SahlNotifCard.Spec(
+                badge = t("LIVE", "مباشر"),
+                tone = SahlNotifCard.Tone.MINT,
+                title = title,
+                subtitle = lanUrl,
+                panelPrimary = lanUrl,
+                panelPrimaryColor = SahlNotifCard.COLOR_GOLD,
+                panelSecondary = t("Sahl Share · Tap to open", "سهل للمشاركة · اضغط للفتح")
+            )
+        }
+        return SahlNotifCard.apply(this, Notification.Builder(this, CH), spec)
+            .setOngoing(true)
+            .setOnlyAlertOnce(true)
             .setContentIntent(openApp(ShareActivity::class.java))
-            .apply { if (progress >= 0) setProgress(100, progress, false) }
             .addAction(Notification.Action.Builder(null, t("Stop", "إيقاف"),
                 PendingIntent.getActivity(this@ShareService, 9, Intent(this@ShareService, ShareActivity::class.java).putExtra("stop", true)
                     .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK), PendingIntent.FLAG_IMMUTABLE)).build())
             .build()
+    }
 
-    private fun alert(id: Int, title: String, text: String, open: PendingIntent) {
-        getSystemService(NotificationManager::class.java).notify(id,
-            SahlNotif.apply(this, Notification.Builder(this, CH_IN))
-                .setContentTitle(title).setContentText(text).setStyle(Notification.BigTextStyle().bigText(text))
-                .setAutoCancel(true).setContentIntent(open).build())
+    private fun alert(
+        id: Int,
+        title: String,
+        text: String,
+        open: PendingIntent,
+        badge: String = t("INCOMING", "وارد"),
+        tone: SahlNotifCard.Tone = SahlNotifCard.Tone.GOLD
+    ) {
+        val spec = SahlNotifCard.Spec(
+            badge = badge,
+            tone = tone,
+            title = title,
+            subtitle = text,
+            panelPrimary = text,
+            panelPrimaryColor = if (tone == SahlNotifCard.Tone.MINT) SahlNotifCard.COLOR_MINT else SahlNotifCard.COLOR_TEXT_PRIMARY
+        )
+        getSystemService(NotificationManager::class.java).notify(
+            id,
+            SahlNotifCard.apply(this, Notification.Builder(this, CH_IN), spec)
+                .setAutoCancel(true)
+                .setContentIntent(open)
+                .build()
+        )
     }
 
     // ---------------------------------------------------------------- events from the server
@@ -121,8 +165,14 @@ class ShareService : Service(), Lan.Events {
         Lan.recordHistory(this, "in", from, t("$count files", "$count ملف"), l?.length() ?: 0L, l?.absolutePath ?: "")
         getSystemService(NotificationManager::class.java).notify(1, note(t("Visible on Wi-Fi as ${Lan.alias(this)}", "ظاهر على الواي فاي باسم ${Lan.alias(this)}"), Lan.ip()))
         main.post { ui?.finished(count, from) }
-        alert(3, t("Received $count files from $from", "تم استلام $count ملف من $from"), t("Saved in Download/Sahl Files", "حُفظت في التنزيلات/Sahl Files"),
-            openApp(MainActivity::class.java) { it.putExtra("path", (l?.parentFile ?: Fs.received).absolutePath).putExtra("select", l?.absolutePath) })
+        alert(
+            3,
+            t("Received $count files from $from", "تم استلام $count ملف من $from"),
+            t("Saved in Download/Sahl Files", "حُفظت في التنزيلات/Sahl Files"),
+            openApp(MainActivity::class.java) { it.putExtra("path", (l?.parentFile ?: Fs.received).absolutePath).putExtra("select", l?.absolutePath) },
+            badge = t("RECEIVED", "تم الاستلام"),
+            tone = SahlNotifCard.Tone.MINT
+        )
     }
 
     override fun message(from: String, text: String) {
@@ -130,7 +180,14 @@ class ShareService : Service(), Lan.Events {
         main.post {
             val u = ui
             if (u != null) u.message(from, text)
-            else alert(4, t("Message from $from", "رسالة من $from"), text, openApp(ShareActivity::class.java))
+            else alert(
+                4,
+                t("Message from $from", "رسالة من $from"),
+                text,
+                openApp(ShareActivity::class.java),
+                badge = t("MESSAGE", "رسالة"),
+                tone = SahlNotifCard.Tone.GOLD
+            )
         }
     }
 }
