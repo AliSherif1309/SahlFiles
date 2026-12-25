@@ -10,7 +10,8 @@ android {
         minSdk = 30            // Android 11+: all-files access, BiometricPrompt with PIN fallback
         targetSdk = 35
         // GitHub Actions run number becomes the version, so every release is newer
-        val run = (System.getenv("GITHUB_RUN_NUMBER") ?: "1").toInt()
+        // Default strictly above latest GitHub Release (v1.39 -> v1.40)
+        val run = (System.getenv("GITHUB_RUN_NUMBER")?.toIntOrNull() ?: 40).coerceAtLeast(40)
         versionCode = run
         versionName = "1.$run"
     }
@@ -27,7 +28,7 @@ android {
     buildTypes {
         getByName("release") {
             isMinifyEnabled = false
-            signingConfig = if (ks != null) signingConfigs.getByName("sahl") else signingConfigs.getByName("debug")
+            if (ks != null) signingConfig = signingConfigs.getByName("sahl")
         }
     }
     buildFeatures { buildConfig = true }

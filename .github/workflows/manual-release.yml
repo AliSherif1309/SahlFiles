@@ -1,0 +1,140 @@
+name: Manual Release Sahl Files
+
+on:
+  workflow_dispatch:
+    inputs:
+      release_notes:
+        description: 'Optional release notes (defaults to latest commit summary)'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify adi-registration absence
+        run: |
+          if [ -f app/src/main/assets/adi-registration.properties ]; then
+            echo "::error::adi-registration.properties must never be committed"
+            exit 1
+          fi
+
+      - name: Read versionName from app/build.gradle.kts
+        id: version
+        run: |
+          python3 - <<'PY' >> "$GITHUB_OUTPUT"
+          import re, pathlib, sys
+          src = pathlib.Path("app/build.gradle.kts").read_text(encoding="utf-8")
+          m = re.search(r'coerceAtLeast\((\d+)\)', src)
+          if not m:
+              m = re.search(r'versionName\s*=\s*"([^"$]+)"', src)
+              if not m:
+                  sys.exit("Could not determine versionName from app/build.gradle.kts")
+              print(f"version={m.group(1).strip()}")
+          else:
+              print(f"version=1.{m.group(1).strip()}")
+          PY
+
+      - name: Restore signing keystore
+        env:
+          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          if [ -z "$KEYSTORE_B64" ] || [ -z "$KEYSTORE_PASS" ]; then
+            echo "::error::KEYSTORE_B64 and KEYSTORE_PASS secrets are required"
+            exit 1
+          fi
+          umask 077
+          printf '%s' "$KEYSTORE_B64" | base64 -d > "$RUNNER_TEMP/release.keystore"
+
+      - name: Set up JDK 17 (zero cache)
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+
+      - name: Set up Gradle 8.9 (zero cache)
+        uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: "8.9"
+          cache-disabled: true
+
+      - name: Run unit tests & build release APK
+        env:
+          KEYSTORE_FILE: ${{ runner.temp }}/release.keystore
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          env -u GITHUB_RUN_NUMBER gradle :app:testDebugUnitTest :app:assembleRelease --no-daemon -q --console=plain
+
+      - name: Zipalign, sign, verify, and generate SHA256SUMS.txt
+        env:
+          VER: ${{ steps.version.outputs.version }}
+          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
+        run: |
+          BUILD_TOOLS="$(ls -d "${ANDROID_SDK_ROOT:-$ANDROID_HOME}/build-tools/"* | sort -V | tail -n 1)"
+          ZIPALIGN="$BUILD_TOOLS/zipalign"
+          APKSIGNER="$BUILD_TOOLS/apksigner"
+
+          BUILT_APK="app/build/outputs/apk/release/app-release.apk"
+          if [ ! -f "$BUILT_APK" ]; then
+            BUILT_APK="app/build/outputs/apk/release/app-release-unsigned.apk"
+          fi
+          if [ ! -f "$BUILT_APK" ]; then
+            echo "::error::Release APK not found after assembleRelease"
+            exit 1
+          fi
+
+          ALIGNED_APK="$RUNNER_TEMP/SahlFiles-v${VER}-aligned.apk"
+          FINAL_APK="SahlFiles-v${VER}.apk"
+
+          "$ZIPALIGN" -f -p 4 "$BUILT_APK" "$ALIGNED_APK"
+          "$ZIPALIGN" -c -p 4 "$ALIGNED_APK"
+
+          "$APKSIGNER" sign \
+            --ks "$RUNNER_TEMP/release.keystore" \
+            --ks-key-alias sahl \
+            --ks-pass env:KEYSTORE_PASS \
+            --key-pass env:KEYSTORE_PASS \
+            --out "$FINAL_APK" \
+            "$ALIGNED_APK"
+
+          VERIFY_OUT="$("$APKSIGNER" verify --verbose --print-certs "$FINAL_APK")"
+          echo "$VERIFY_OUT"
+          EXPECTED_SHA256="29749f664c0b22349814f710f6d856fb3d857b15b9e8a217cbfa4b74e66c79be"
+          if ! echo "$VERIFY_OUT" | tr '[:upper:]' '[:lower:]' | grep -q "$EXPECTED_SHA256"; then
+            echo "::error::APK signing certificate does not match expected CN=Sahl Apps keystore fingerprint"
+            exit 1
+          fi
+
+          rm -f "$ALIGNED_APK" "${FINAL_APK}.idsig"
+          sha256sum "$FINAL_APK" > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          VER: ${{ steps.version.outputs.version }}
+          CUSTOM_NOTES: ${{ github.event.inputs.release_notes }}
+        run: |
+          FINAL_APK="SahlFiles-v${VER}.apk"
+          SHA256="$(awk '{print $1}' SHA256SUMS.txt)"
+          if [ -n "$CUSTOM_NOTES" ]; then
+            printf '%s\n\n**SHA-256 (`%s`):** `%s`\n' "$CUSTOM_NOTES" "$FINAL_APK" "$SHA256" > "$RUNNER_TEMP/notes.txt"
+          else
+            MSG="$(git log -1 --pretty=%s)"
+            printf '%s\n\n**SHA-256 (`%s`):** `%s`\n' "$MSG" "$FINAL_APK" "$SHA256" > "$RUNNER_TEMP/notes.txt"
+          fi
+          gh release create "v${VER}" "$FINAL_APK" SHA256SUMS.txt \
+            --title "Sahl Files v${VER}" \
+            --notes-file "$RUNNER_TEMP/notes.txt" \
+            --latest
+
+      - name: Clean up keystore
+        if: always()
+        run: rm -f "$RUNNER_TEMP/release.keystore"
