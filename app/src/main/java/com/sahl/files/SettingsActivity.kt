@@ -444,18 +444,23 @@ class SettingsActivity : Activity() {
 
     private fun refreshHealthSummary() {
         if (!::healthSubTv.isInitialized) return
-        val items = FilesHealth.evaluate(FilesHealth.capture(this))
-        val (ready, total) = FilesHealth.summaryCounts(items)
-        val needsSetup = items.any { it.state == FilesHealth.ReadinessState.SETUP }
-
-        healthSubTv.text = t("$ready of $total permissions ready", "$ready من $total أذونات جاهزة")
-        healthPillHolder.removeAllViews()
-        val pill = if (needsSetup) {
-            SahlUi.statusPill(this, t("Setup", "إعداد"), 0x26D4AF37, if (C.night) C.GOLD_LIGHT else 0xFFB08415.toInt())
-        } else {
-            SahlUi.statusPill(this, t("Ready", "جاهز"), C.SEL, C.GREEN)
-        }
-        healthPillHolder.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+        val appCtx = applicationContext
+        Thread {
+            val items = FilesHealth.evaluate(FilesHealth.capture(appCtx))
+            val (ready, total) = FilesHealth.summaryCounts(items)
+            val needsSetup = items.any { it.state == FilesHealth.ReadinessState.SETUP }
+            runOnUiThread {
+                if (isFinishing || !::healthSubTv.isInitialized) return@runOnUiThread
+                healthSubTv.text = t("$ready of $total permissions ready", "$ready من $total أذونات جاهزة")
+                healthPillHolder.removeAllViews()
+                val pill = if (needsSetup) {
+                    SahlUi.statusPill(this, t("Setup", "إعداد"), 0x26D4AF37, if (C.night) C.GOLD_LIGHT else 0xFFB08415.toInt())
+                } else {
+                    SahlUi.statusPill(this, t("Ready", "جاهز"), C.SEL, C.GREEN)
+                }
+                healthPillHolder.addView(pill, LinearLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT))
+            }
+        }.start()
     }
 
     private fun showCreditsDialog() {

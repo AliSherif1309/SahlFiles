@@ -21,10 +21,11 @@ class UnionProvider : ContentProvider() {
         val q = (uri.getQueryParameter("q") ?: "").trim()
         if (q.length < 2) return out
         try {
+            val escaped = q.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
             c.contentResolver.query(MediaStore.Files.getContentUri("external"),
                 arrayOf(MediaStore.Files.FileColumns.DISPLAY_NAME, MediaStore.Files.FileColumns.DATA, MediaStore.Files.FileColumns.DATE_MODIFIED),
-                "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? AND ${MediaStore.Files.FileColumns.MIME_TYPE} IS NOT NULL",
-                arrayOf("%$q%"), MediaStore.Files.FileColumns.DATE_MODIFIED + " DESC")?.use {
+                "${MediaStore.Files.FileColumns.DISPLAY_NAME} LIKE ? ESCAPE '\\' AND ${MediaStore.Files.FileColumns.MIME_TYPE} IS NOT NULL",
+                arrayOf("%$escaped%"), MediaStore.Files.FileColumns.DATE_MODIFIED + " DESC")?.use {
                 while (it.moveToNext() && out.count < 15) {
                     val path = it.getString(1) ?: continue
                     if (path.contains("/Android/data/") || path.contains("/.")) continue

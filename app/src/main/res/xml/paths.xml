@@ -1,6 +1,7 @@
 <?xml version="1.0" encoding="utf-8"?>
 <paths>
     <external-path name="ext" path="." />
-    <cache-path name="cache" path="." />
-    <root-path name="root" path="." />
+    <root-path name="storage" path="storage/" />
+    <cache-path name="vault_open" path="vault_open/" />
+    <cache-path name="archive_preview" path="archive_preview/" />
 </paths>

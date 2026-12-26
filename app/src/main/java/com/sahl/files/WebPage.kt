@@ -143,9 +143,9 @@ tr.on{background:var(--sel)}
 <div id="view" class="hide" onclick="if(event.target===this)closeV()"><span class="x" onclick="closeV()">✕</span><div id="vbox"></div></div>
 </main>
 <script>
-let C=sessionStorage.getItem('c')||'',P='/',ITEMS=[],VIS=[],SHARED=[];const SEL=new Set();
+let P='/',ITEMS=[],VIS=[],SHARED=[];const SEL=new Set();
 const ${'$'}=id=>document.getElementById(id);
-const q=(path,extra)=>'?c='+C+'&p='+encodeURIComponent(path)+(extra||'');
+const q=(path,extra)=>'?p='+encodeURIComponent(path)+(extra||'');
 const join=(a,b)=>(a=='/'?'':a)+'/'+b;
 function size(n){const u=['B','KB','MB','GB','TB'];let i=0;while(n>=1024&&i<4){n/=1024;i++}return n.toFixed(i?1:0)+' '+u[i]}
 function icon(n,d){if(d)return'📁';const e=n.split('.').pop().toLowerCase();
@@ -158,14 +158,15 @@ function kind(n,d){if(d)return'dir';const e=n.split('.').pop().toLowerCase();
  if(['zip','rar','7z','tar','gz'].includes(e))return'arc';if(e=='apk')return'apk';return'other'}
 const isImg=n=>/\.(jpe?g|png|webp|gif|bmp|heic)${'$'}/i.test(n),isVid=n=>/\.(mp4|webm|mkv|mov|3gp|m4v)${'$'}/i.test(n),
       isAud=n=>/\.(mp3|m4a|ogg|wav|flac|aac|opus)${'$'}/i.test(n),isDoc=n=>/\.(pdf|txt|log|md|json|xml|csv|html?|svg)${'$'}/i.test(n);
-async function api(u,opt){const r=await fetch(u,opt);if(r.status==401||r.status==429){sessionStorage.removeItem('c');location.reload()}return r}
-async function go(){C=${'$'}('code').value.trim();const r=await fetch('/fs/info?c='+C);
- if(r.status!=200){${'$'}('err').textContent=r.status==429?'Too many tries · محاولات كثيرة':'Wrong code · رمز خاطئ';return}
- sessionStorage.setItem('c',C);const j=await r.json();
+async function api(u,opt){const r=await fetch(u,opt);if(r.status==401||r.status==429){${'$'}('app').classList.add('hide');${'$'}('login').classList.remove('hide');if(r.status==429)${'$'}('err').textContent='Too many tries · محاولات كثيرة'}return r}
+async function openApp(){const r=await api('/fs/info');if(r.status!=200)return false;const j=await r.json();
  ${'$'}('dev').textContent=j.device+' · free '+size(j.free)+' of '+size(j.total)+' · متاح '+size(j.free)+' من '+size(j.total);
  ${'$'}('note').textContent=j.full?'':'Showing the Received folder only. To see all phone files, turn on “Let the browser see all my files” in Sahl Share. · يعرض مجلد المستلمة فقط.';
  ${'$'}('login').classList.add('hide');${'$'}('app').classList.remove('hide');
- P=decodeURIComponent(location.hash.slice(1))||'/';ls(P);shared()}
+ P=decodeURIComponent(location.hash.slice(1))||'/';ls(P);shared();return true}
+async function go(){const code=${'$'}('code').value.trim();const r=await fetch('/web/auth',{method:'POST',body:code});
+ if(r.status!=200){${'$'}('err').textContent=r.status==429?'Too many tries · محاولات كثيرة':'Wrong code · رمز خاطئ';return}
+ await openApp()}
 function tab(n){${'$'}('p1').classList.toggle('hide',n!=1);${'$'}('p2').classList.toggle('hide',n!=2);${'$'}('t1').classList.toggle('on',n==1);${'$'}('t2').classList.toggle('on',n==2);if(n==2)shared()}
 function selUI(){const n=SEL.size;${'$'}('selbar').classList.toggle('hide',!n);${'$'}('selcount').textContent=n+' selected · محدد';
  const all=${'$'}('ckall');if(all){const vn=VIS.filter(i=>SEL.has(i.n)).length;all.checked=VIS.length&&vn==VIS.length;all.indeterminate=vn>0&&vn<VIS.length}
@@ -173,7 +174,7 @@ function selUI(){const n=SEL.size;${'$'}('selbar').classList.toggle('hide',!n);$
 function selAll(on){if(on)VIS.forEach(i=>SEL.add(i.n));else SEL.clear();selUI()}
 function dlSel(){if(!SEL.size)return;location.href='/fs/zipsel'+q(P,'&names='+encodeURIComponent(JSON.stringify([...SEL])))}
 async function rmSel(){if(!SEL.size||!confirm('Move '+SEL.size+' items to the Recycle bin on the phone? · نقل '+SEL.size+' عنصر إلى المحذوفات على الهاتف؟'))return;
- let bad=0;for(const n of [...SEL]){const r=await api('/fs/delete'+q(join(P,n)));if(r.status!=200)bad++}if(bad)alert(bad+' could not be deleted · تعذّر حذف '+bad);SEL.clear();ls(P)}
+ let bad=0;for(const n of [...SEL]){const r=await api('/fs/delete'+q(join(P,n)),{method:'POST',headers:{'X-Sahl-Req':'1'}});if(r.status!=200)bad++}if(bad)alert(bad+' could not be deleted · تعذّر حذف '+bad);SEL.clear();ls(P)}
 async function ls(path){const r=await api('/fs/ls'+q(path,${'$'}('hid').checked?'&h=1':''));if(r.status!=200){if(path!='/')ls('/');return}
  const j=await r.json();if(j.path!=P)SEL.clear();P=j.path;ITEMS=j.items;location.hash=encodeURIComponent(P);
  const parts=P.split('/').filter(x=>x);let acc='',h='<a href="#" onclick="ls(\'/\');return false">📱 Phone · الهاتف</a>';
@@ -219,9 +220,9 @@ function openF(full,name){const u='/fs/get'+q(full);const v=${'$'}('vbox');v.inn
  else{location.href='/fs/get'+q(full,'&dl=1');return}
  v.append(el);${'$'}('view').classList.remove('hide')}
 function closeV(){${'$'}('vbox').innerHTML='';${'$'}('view').classList.add('hide')}
-async function mk(){const n=prompt('New folder name · اسم المجلد');if(!n)return;await api('/fs/mkdir'+q(P,'&n='+encodeURIComponent(n)));ls(P)}
-async function ren(full,old){const n=prompt('New name · الاسم الجديد',old);if(!n||n==old)return;const r=await api('/fs/rename'+q(full,'&n='+encodeURIComponent(n)));if(r.status!=200)alert('Could not rename · تعذّرت إعادة التسمية');ls(P)}
-async function rm(full,name){if(!confirm('Move “'+name+'” to the Recycle bin on the phone? · نقل «'+name+'» إلى المحذوفات على الهاتف؟'))return;const r=await api('/fs/delete'+q(full));if(r.status!=200)alert('Could not delete · تعذّر الحذف');ls(P)}
+async function mk(){const n=prompt('New folder name · اسم المجلد');if(!n)return;await api('/fs/mkdir'+q(P,'&n='+encodeURIComponent(n)),{method:'POST',headers:{'X-Sahl-Req':'1'}});ls(P)}
+async function ren(full,old){const n=prompt('New name · الاسم الجديد',old);if(!n||n==old)return;const r=await api('/fs/rename'+q(full,'&n='+encodeURIComponent(n)),{method:'POST',headers:{'X-Sahl-Req':'1'}});if(r.status!=200)alert('Could not rename · تعذّرت إعادة التسمية');ls(P)}
+async function rm(full,name){if(!confirm('Move “'+name+'” to the Recycle bin on the phone? · نقل «'+name+'» إلى المحذوفات على الهاتف؟'))return;const r=await api('/fs/delete'+q(full),{method:'POST',headers:{'X-Sahl-Req':'1'}});if(r.status!=200)alert('Could not delete · تعذّر الحذف');ls(P)}
 function up(file,rel,last,count){return new Promise(res=>{const row=document.createElement('div');row.innerHTML='<div class="s"><span></span> · <b></b></div><div class="bar"><i></i></div>';
  row.querySelector('span').textContent=rel||file.name;${'$'}('ups').append(row);const x=new XMLHttpRequest();
  x.open('POST','/fs/put'+q(P,'&n='+encodeURIComponent(rel||file.name)+(last?'&last=1&count='+count:'')));
@@ -241,7 +242,7 @@ d.ondrop=async e=>{e.preventDefault();d.classList.remove('over');const out=[];
  many(out)};
 document.addEventListener('keydown',e=>{if(e.key=='F5'&&!e.ctrlKey){e.preventDefault();${'$'}('p2').classList.contains('hide')?ls(P):shared()}});
 async function shared(){const f=${'$'}('files');f.textContent='Loading… · جارٍ التحديث…';
- const r=await api('/web/list?c='+C);if(r.status!=200){f.textContent='Could not load · تعذر التحميل';return}
+ const r=await api('/web/list');if(r.status!=200){f.textContent='Could not load · تعذر التحميل';return}
  const j=await r.json();SHARED=j.files||[];renderShared()}
 function renderShared(){const f=${'$'}('files');
  if(!SHARED.length){f.textContent='Nothing picked in “To send” on the phone · لا توجد ملفات';return}
@@ -263,18 +264,16 @@ function renderShared(){const f=${'$'}('files');
  for(const x of list){const tr=document.createElement('tr');
   const ic=document.createElement('td');ic.style.width='42px';ic.textContent=icon(x.name,false);tr.append(ic);
   const nm=document.createElement('td');nm.className='n';
-  const a=document.createElement('a');a.href='/web/dl?c='+C+'&i='+x.i;a.textContent=x.name;nm.append(a);
+  const a=document.createElement('a');a.href='/web/dl?i='+x.i;a.textContent=x.name;nm.append(a);
   const sub=document.createElement('div');sub.className='s';sub.textContent=size(x.size);nm.append(sub);tr.append(nm);
   const act=document.createElement('td');act.className='r act';
-  const dl=document.createElement('a');dl.textContent='⬇';dl.title='Download';dl.href='/web/dl?c='+C+'&i='+x.i;act.append(dl);
+  const dl=document.createElement('a');dl.textContent='⬇';dl.title='Download';dl.href='/web/dl?i='+x.i;act.append(dl);
   tr.append(act);tbl.append(tr)}
  f.append(tbl)}
-async function getClip(){const r=await api('/web/clip?c='+C);if(r.status!=200)return;const j=await r.json();${'$'}('clipout').textContent=j.text||'—'}
-async function sendClip(){const v=(${'$'}('clipin').value||'').trim();if(!v)return;const r=await api('/web/clip?c='+C,{method:'POST',body:v});if(r.status==200){${'$'}('clipin').value='';${'$'}('clipout').textContent='Sent ✓ · تم الإرسال ✓'}}
+async function getClip(){const r=await api('/web/clip');if(r.status!=200)return;const j=await r.json();${'$'}('clipout').textContent=j.text||'—'}
+async function sendClip(){const v=(${'$'}('clipin').value||'').trim();if(!v)return;const r=await api('/web/clip',{method:'POST',body:v});if(r.status==200){${'$'}('clipin').value='';${'$'}('clipout').textContent='Sent ✓ · تم الإرسال ✓'}}
 document.addEventListener('keydown',e=>{if(e.key=='Escape')closeV()});
 ${'$'}('code').onkeyup=e=>{if(e.key=='Enter')go()};
-const urlCode=new URLSearchParams(location.search).get('c');
-if(urlCode){C=urlCode.trim()}
-if(C){${'$'}('code').value=C;go()}
+(async()=>{const t=new URLSearchParams(location.search).get('t');if(t){history.replaceState({},'',location.pathname+location.hash);const r=await fetch('/web/redeem',{method:'POST',credentials:'same-origin',body:t});if(r.ok){openApp();return}}const r=await fetch('/web/auth',{credentials:'same-origin'});if(r.ok)openApp()})().catch(()=>{});
 </script></body></html>"""
 }

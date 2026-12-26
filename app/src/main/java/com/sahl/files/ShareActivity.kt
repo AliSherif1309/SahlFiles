@@ -98,9 +98,12 @@ class ShareActivity : Activity(), Lan.Events {
     private fun take(i: Intent) {
         val paths = i.getStringArrayListExtra("paths")
         if (paths != null) {
+            // Reject external apps trying to smuggle internal app-data paths via exported ShareActivity.
+            val safePaths = paths.filter { Lan.isAllowedSharePath(this, it) }
+            if (safePaths.isEmpty()) return
             text = null
             bg.execute {
-                val loaded = Lan.fileItems(paths)
+                val loaded = Lan.fileItems(safePaths)
                 main.post {
                     if (!isFinishing) {
                         items = loaded
@@ -278,17 +281,20 @@ class ShareActivity : Activity(), Lan.Events {
         val ip = Lan.ip()
         statusTv.text = if (ip == "?") t("Not on Wi-Fi — connect to Wi-Fi or turn on hotspot", "غير متصل بالواي فاي — اتصل بشبكة أو شغّل نقطة الاتصال")
                         else t("Visible on Wi-Fi · $ip", "ظاهر على الواي فاي · $ip")
-        val code = ShareService.inst?.server?.code ?: "…"
+        val srv = ShareService.inst?.server
+        val code = srv?.code ?: "…"
         webTv.text = if (ip == "?") "—" else "http://$ip:${Lan.PORT}\n" + t("Code: ", "الرمز: ") + code
-        if (ip != "?" && code != "…") {
-            val url = "http://$ip:${Lan.PORT}/?c=$code"
-            if (url != lastQrUrl) {
-                lastQrUrl = url
+        if (ip != "?" && srv != null) {
+            val qrKey = "$ip:${Lan.PORT}:$code"
+            if (qrKey != lastQrUrl) {
+                lastQrUrl = qrKey
+                val token = srv.mintQrToken()
+                val url = "http://$ip:${Lan.PORT}/?t=$token"
                 val sz = dp(140)
                 bg.execute {
                     val bmp = makeQr(url, sz)
                     main.post {
-                        if (!isFinishing && lastQrUrl == url) {
+                        if (!isFinishing && lastQrUrl == qrKey) {
                             if (bmp != null) {
                                 qrIv.setImageBitmap(bmp)
                                 qrIv.gone(false)

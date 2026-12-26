@@ -121,12 +121,18 @@ class TransferService : Service() {
     @Volatile private var cancelled = false
     private var running = false
     private var latestStartId = -1
+    private var wakeLock: android.os.PowerManager.WakeLock? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
         inst = this
+        wakeLock = try {
+            getSystemService(android.os.PowerManager::class.java)
+                .newWakeLock(android.os.PowerManager.PARTIAL_WAKE_LOCK, "SahlFiles:Transfer")
+                .apply { setReferenceCounted(false); acquire(30 * 60_000L) }
+        } catch (_: Exception) { null }
         val nm = getSystemService(NotificationManager::class.java)
         nm.createNotificationChannel(NotificationChannel(CH, t("File transfers", "نقل الملفات"), NotificationManager.IMPORTANCE_LOW))
         nm.createNotificationChannel(NotificationChannel(CH_DONE, t("Transfer complete", "اكتمال النقل"), NotificationManager.IMPORTANCE_DEFAULT))
@@ -175,6 +181,9 @@ class TransferService : Service() {
         inst = null
         cancelled = true
         synchronized(pauseLock) { paused = false; pauseLock.notifyAll() }
+        synchronized(queueLock) { queue.clear() }
+        try { if (wakeLock?.isHeld == true) wakeLock?.release() } catch (_: Exception) {}
+        wakeLock = null
         worker.shutdownNow()
         currentStatus = null
         main.post { listener?.invoke(null) }

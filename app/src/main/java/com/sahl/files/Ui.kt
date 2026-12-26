@@ -111,6 +111,8 @@ fun Context.cardBox() = LinearLayout(this).apply {
 fun lp(w: Int = MATCH_PARENT, h: Int = WRAP_CONTENT, weight: Float = 0f) = LinearLayout.LayoutParams(w, h, weight)
 fun LinearLayout.LayoutParams.margins(c: Context, l: Int = 0, tp: Int = 0, r: Int = 0, b: Int = 0) =
     apply { setMargins(c.dp(l), c.dp(tp), c.dp(r), c.dp(b)) }
+fun LinearLayout.LayoutParams.marginsRelative(c: Context, start: Int = 0, tp: Int = 0, end: Int = 0, b: Int = 0) =
+    apply { topMargin = c.dp(tp); bottomMargin = c.dp(b); marginStart = c.dp(start); marginEnd = c.dp(end) }
 
 /** Title row with an optional back arrow and vector icon actions. */
 fun Activity.topBar(title: String, back: Boolean, vararg actions: Pair<Int, () -> Unit>) =
@@ -177,6 +179,18 @@ fun Activity.progress(title: String): Pair<Dialog, (String, Int) -> Unit> {
             msg.text = text
             if (p < 0) bar.isIndeterminate = true else { bar.isIndeterminate = false; bar.progress = p }
         }
+    }
+}
+
+/** Proper Arabic pluralization (1 / 2 / 3-10 / 11+); falls back to English singular/plural. */
+fun countLabel(n: Int, enOne: String, enMany: String, arOne: String, arTwo: String, arFew: String, arMany: String): String {
+    if (!isAr) return "$n ${if (n == 1) enOne else enMany}"
+    val mod100 = n % 100
+    return when {
+        n == 1 -> arOne
+        n == 2 -> arTwo
+        mod100 in 3..10 -> "$n $arFew"
+        else -> "$n $arMany"
     }
 }
 

@@ -56,7 +56,7 @@ class MainActivity : Activity() {
     private val ioPool = Executors.newSingleThreadExecutor()
     private val loadGen = AtomicLong(0)
     private class RowMeta(val isDir: Boolean, val size: Long, val mod: Long, val count: Int, val iconRes: Int, val isThumb: Boolean, val dateStr: String)
-    private val rowMeta = java.util.concurrent.ConcurrentHashMap<String, RowMeta>()
+    private val rowMeta = LruCache<String, RowMeta>(2000)
 
     private var built = false
     private lateinit var pathTv: TextView
@@ -127,9 +127,25 @@ class MainActivity : Activity() {
         SahlCore.catchCrashes(this)
         super.onCreate(b)
         C.init(this)
+        val appCtx = applicationContext
+        ioPool.execute {
+            if (!Vault.unlocked) Vault.purgeOpenCache(appCtx)
+            Zip.purgePreviewCache(appCtx)
+        }
+        if (b != null) {
+            val savedTabs = b.getStringArrayList("tabs")
+            if (!savedTabs.isNullOrEmpty()) {
+                tabs.clear()
+                savedTabs.forEach { p -> val d = File(p); tabs.add(Tab(d, tabLabel(d))) }
+                activeTab = b.getInt("activeTab", 0).coerceIn(0, tabs.lastIndex)
+                dir = tabs[activeTab].dir
+            }
+        }
         intent.getStringExtra("path")?.let { dir = File(it) }
-        tabs[0].dir = dir
-        tabs[0].title = tabLabel(dir)
+        if (activeTab in tabs.indices) {
+            tabs[activeTab].dir = dir
+            tabs[activeTab].title = tabLabel(dir)
+        }
         pendingSelect = intent.getStringExtra("select")
         val f = IntentFilter().apply {
             addAction(Intent.ACTION_MEDIA_MOUNTED)
@@ -138,7 +154,14 @@ class MainActivity : Activity() {
             addAction(Intent.ACTION_MEDIA_EJECT)
             addDataScheme("file")
         }
-        registerReceiver(mediaRx, f, Context.RECEIVER_EXPORTED)
+        if (android.os.Build.VERSION.SDK_INT >= 33) registerReceiver(mediaRx, f, Context.RECEIVER_EXPORTED)
+        else registerReceiver(mediaRx, f)
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putStringArrayList("tabs", ArrayList(tabs.map { it.dir.absolutePath }))
+        outState.putInt("activeTab", activeTab)
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -595,7 +618,7 @@ class MainActivity : Activity() {
             if (loadGen.get() != gen) return@execute
             val all = (target.listFiles() ?: emptyArray()).filter { showHidden || !it.name.startsWith(".") }
             val df = DateFormat.getDateInstance(DateFormat.MEDIUM)
-            for (f in all) rowMeta[f.absolutePath] = buildMeta(f, df)
+            for (f in all) rowMeta.put(f.absolutePath, buildMeta(f, df))
             val s = sorted(all)
             if (loadGen.get() != gen) return@execute
             main.post {
@@ -633,7 +656,13 @@ class MainActivity : Activity() {
         when {
             s == null -> { dirSizes.keys.removeAll { it.startsWith(dir.absolutePath) }; buildPlaces(); buildStorageCards(); load(dir, keep = true) }
             viewingRecent -> { showRecent(); swipe.isRefreshing = false }
-            else -> { items = items.filter { it.exists() }; adapter.notifyDataSetChanged(); swipe.isRefreshing = false }
+            else -> {
+                val snap = items.toList()
+                ioPool.execute {
+                    val kept = snap.filter { it.exists() }
+                    main.post { if (!isFinishing) { items = kept; adapter.notifyDataSetChanged(); swipe.isRefreshing = false } }
+                }
+            }
         }
     }
 
@@ -1092,11 +1121,11 @@ class MainActivity : Activity() {
                             onPositive = {
                                 val (rd, _) = progress(t("Restoring", "جارٍ الاستعادة"))
                                 Thread {
-                                    val ok = Trash.restore(item)
-                                    if (ok) Fs.notifyMediaChanged(this, listOf(File(item.from)))
+                                    val restored = Trash.restoreWithResult(item)
+                                    if (restored != null) Fs.notifyMediaChanged(this, listOf(restored))
                                     main.post {
                                         rd.dismiss()
-                                        toast(if (ok) t("Restored", "تمت الاستعادة") else t("Could not restore", "تعذّرت الاستعادة"))
+                                        toast(if (restored != null) t("Restored", "تمت الاستعادة") else t("Could not restore", "تعذّرت الاستعادة"))
                                         load(dir, keep = true)
                                     }
                                 }.start()
@@ -1173,12 +1202,20 @@ class MainActivity : Activity() {
                 row.tag = h
             }
             val f = items[p]
-            val m = rowMeta[f.absolutePath] ?: buildMeta(f, df).also { rowMeta[f.absolutePath] = it }
+            val cached = rowMeta.get(f.absolutePath)
+            val m = cached ?: RowMeta(false, 0L, 0L, 0, Fs.iconRes(f), Fs.isImage(f) || Fs.isVideo(f), "").also {
+                ioPool.execute {
+                    val real = buildMeta(f, df)
+                    rowMeta.put(f.absolutePath, real)
+                    main.post { if (!isFinishing) adapter.notifyDataSetChanged() }
+                }
+            }
             h.star.gone(f.absolutePath !in favSet)
             h.name.text = f.name
             h.sub.text = when {
                 searching != null -> f.parent?.removePrefix(Fs.root.absolutePath)?.ifEmpty { "/" } ?: ""
-                m.isDir -> t("${m.count} items", "${m.count} عنصر") +
+                cached == null -> "…"
+                m.isDir -> countLabel(m.count, "item", "items", "عنصر واحد", "عنصران", "عناصر", "عنصرًا") +
                     (if (showSizes) " · " + (dirSizes[f.absolutePath]?.human() ?: "…") else "") + " · " + m.dateStr
                 else -> m.size.human() + " · " + m.dateStr
             }
