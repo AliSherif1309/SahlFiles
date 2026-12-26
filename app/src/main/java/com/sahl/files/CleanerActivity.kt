@@ -110,7 +110,7 @@ class CleanerActivity : Activity() {
         if (!usage) btns.addView(button(t("Show sizes", "إظهار الأحجام"), false) {
             toast(t("Find Sahl Files and allow usage access", "ابحث عن سهل للملفات واسمح بالوصول للاستخدام"))
             startActivity(Intent(Settings.ACTION_USAGE_ACCESS_SETTINGS))
-        }, lp(WRAP_CONTENT).margins(this, l = 8))
+        }, lp(WRAP_CONTENT).marginsRelative(this, start = 8))
         if (!usage && !Sh.granted()) return
         Thread {
             val apps = if (usage) Sh.appCaches(this) else emptyList()
@@ -121,9 +121,23 @@ class CleanerActivity : Activity() {
                     (if (Sh.granted()) "" else "\n" + t("Tap an app to clear it from its settings page, or allow Shizuku to clear all at once.", "اضغط تطبيقًا لمسحه من صفحة إعداداته، أو اسمح لـ Shizuku لمسح الكل مرة واحدة."))
                 if (Sh.granted()) btns.addView(button(t("Clear all caches", "مسح كل الذاكرة المؤقتة")) {
                     val (d, _) = progress(t("Clearing caches", "مسح الذاكرة المؤقتة"))
-                    Thread { val ok = Sh.clearAllCaches(); main.post { d.dismiss(); toast(if (ok) t("Freed ${total.human()}", "تم تحرير ${total.human()}") else t("Android refused — try again", "رفض أندرويد — أعد المحاولة")); drawCacheCard() } }.start()
+                    Thread {
+                        val ok = Sh.clearAllCaches()
+                        val after = if (ok && usage) Sh.appCaches(this).sumOf { it.cache } else total
+                        val delta = (total - after).coerceAtLeast(0L)
+                        main.post {
+                            d.dismiss()
+                            val msg = when {
+                                !ok -> t("Android refused — try again", "رفض أندرويد — أعد المحاولة")
+                                usage && delta > 0L -> t("Freed ${delta.human()}", "تم تحرير ${delta.human()}")
+                                else -> t("Caches trimmed", "تم مسح الذاكرة المؤقتة")
+                            }
+                            toast(msg)
+                            drawCacheCard()
+                        }
+                    }.start()
                 }, 0)
-                if (apps.isNotEmpty()) btns.addView(button(t("Per app", "لكل تطبيق"), false) { perApp(apps) }, lp(WRAP_CONTENT).margins(this, l = 8))
+                if (apps.isNotEmpty()) btns.addView(button(t("Per app", "لكل تطبيق"), false) { perApp(apps) }, lp(WRAP_CONTENT).marginsRelative(this, start = 8))
             }
         }.start()
     }
@@ -217,7 +231,7 @@ class CleanerActivity : Activity() {
         SahlUi.sahlDialog(
             a = this,
             title = t("Clean ${picked.size} items?", "تنظيف ${picked.size} عنصر؟"),
-            message = t("Junk and empty folders are deleted. Your own files go to the Recycle bin for 30 days.", "تُحذف الملفات غير المفيدة والمجلدات الفارغة. ملفاتك تنتقل إلى المحذوفات لمدة 30 يومًا."),
+            message = t("Selected items move to the Recycle bin for 30 days (app leftovers via Shizuku are removed immediately).", "تنتقل العناصر المحددة إلى المحذوفات لمدة 30 يومًا (بقايا التطبيقات عبر Shizuku تُحذف فورًا)."),
             positiveText = t("Clean", "تنظيف"),
             onPositive = { doClean(picked, false) },
             neutralText = t("Delete forever", "حذف نهائي"),
@@ -408,6 +422,11 @@ class CleanerActivity : Activity() {
     // ---------------------------------------------------------------- rows
 
     private inner class Adapter : BaseAdapter() {
+        private var sectionStats: Map<Int, Pair<Int, Long>> = emptyMap()
+        override fun notifyDataSetChanged() {
+            sectionStats = found.groupBy { it.section }.mapValues { (_, list) -> list.size to list.sumOf { it.size } }
+            super.notifyDataSetChanged()
+        }
         override fun getCount() = rows.size
         override fun getItem(p: Int) = rows[p]
         override fun getItemId(p: Int) = p.toLong()
@@ -418,8 +437,8 @@ class CleanerActivity : Activity() {
             val r = rows[p]
             if (r.found == null) {
                 val tv = (convert as? TextView) ?: label("", 15f, C.GREEN, true).apply { setPadding(dp(18), dp(18), dp(18), dp(6)) }
-                val items = found.filter { it.section == r.header }
-                tv.text = "${CleanEngine.title(r.header)}  ·  ${items.size}  ·  ${items.sumOf { it.size }.human()}"
+                val (cnt, bytes) = sectionStats[r.header] ?: (0 to 0L)
+                tv.text = "${CleanEngine.title(r.header)}  ·  $cnt  ·  ${bytes.human()}"
                 return tv
             }
             val row = (convert as? LinearLayout) ?: LinearLayout(this@CleanerActivity).apply {

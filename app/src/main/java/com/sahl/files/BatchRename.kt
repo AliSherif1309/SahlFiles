@@ -22,6 +22,8 @@ import java.util.Date
 import java.util.Locale
 import java.util.UUID
 import java.util.concurrent.Executors
+import org.json.JSONArray
+import org.json.JSONObject
 
 /**
  * Batch Rename Tool: Find & Replace, Sequential Numbering, Date Prefix/Suffix,
@@ -54,6 +56,22 @@ object BatchRename {
     ): Boolean {
         if (toRename.isEmpty()) return true
         val token = UUID.randomUUID().toString().take(8)
+        fun writeRecovery(items: List<Triple<File, File, File>>) {
+            val grouped = items.groupBy { it.first.parentFile }
+            grouped.forEach { (parent, rows) ->
+                if (parent == null) return@forEach
+                val data = JSONArray()
+                rows.forEach { (original, temp, final) ->
+                    val current = when {
+                        temp.exists() -> temp
+                        final.exists() && !original.exists() -> final
+                        else -> return@forEach
+                    }
+                    data.put(JSONObject().put("current", current.name).put("original", original.name).put("final", final.name))
+                }
+                if (data.length() > 0) try { File(parent, ".sahl_rename_recovery_$token.json").writeText(data.toString()) } catch (_: Exception) {}
+            }
+        }
         // Triple(originalSrc, tempFile, finalDst)
         val pass1 = ArrayList<Triple<File, File, File>>(toRename.size)
         for ((idx, pair) in toRename.withIndex()) {
@@ -64,9 +82,11 @@ object BatchRename {
                 pass1.add(Triple(src, tmp, dst))
             } else {
                 // Roll back pass 1 in reverse order
+                var rollbackOk = true
                 for ((orig, t, _) in pass1.asReversed()) {
-                    renameOp(t, orig)
+                    if (!renameOp(t, orig)) rollbackOk = false
                 }
+                if (!rollbackOk) writeRecovery(pass1)
                 return false
             }
         }
@@ -74,16 +94,19 @@ object BatchRename {
         for (i in pass1.indices) {
             val item = pass1[i]
             val (_, tmp, dst) = item
-            if (renameOp(tmp, dst)) {
+            val canWrite = !dst.exists() && renameOp(tmp, dst)
+            if (canWrite) {
                 pass2Done.add(item)
             } else {
                 // Roll back completed pass 2 entries to temp, then all to original
+                var rollbackOk = true
                 for ((_, t, d) in pass2Done.asReversed()) {
-                    renameOp(d, t)
+                    if (!renameOp(d, t)) rollbackOk = false
                 }
                 for ((orig, t, _) in pass1.asReversed()) {
-                    renameOp(t, orig)
+                    if (t.exists() && !renameOp(t, orig)) rollbackOk = false
                 }
+                if (!rollbackOk) writeRecovery(pass1)
                 return false
             }
         }
@@ -103,96 +126,59 @@ object BatchRename {
         fun field(hint: String, initial: String = "", numeric: Boolean = false) =
             SahlUi.sahlInput(a, hint = hint, initial = initial, numeric = numeric).apply { textSize = 14f }
 
+        var ignoreCase = true
+        var useSeq = false
+        var padIdx = 2
+        var dateIdx = 0
+        var caseIdx = 0
+
         val findEt = field(t("Find text…", "بحث عن نص…"))
         val replEt = field(t("Replace with…", "استبدال بـ…"))
-        val ignoreCaseCb = CheckBox(a).apply {
-            text = t("Ignore case", "تجاهل حالة الأحرف")
-            setTextColor(C.TEXT)
-            SahlUi.applyFont(this)
-            isChecked = true
-        }
-
-        val seqCb = CheckBox(a).apply {
-            text = t("Sequential numbering", "ترقيم تسلسلي")
-            setTextColor(C.TEXT)
-            SahlUi.applyFont(this)
-        }
         val seqPrefixEt = field(t("Prefix (e.g. Invoice_)", "بادئة (مثل Invoice_)"))
         val seqStartEt = field(t("Start", "البداية"), "1", numeric = true)
-        val padOpts = arrayOf("1", "01 (2)", "001 (3)", "0001 (4)")
-        val padSp = Spinner(a).apply {
-            adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item, padOpts)
-            setSelection(2)
-        }
-        val seqRow = LinearLayout(a).apply {
-            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
-            addView(seqPrefixEt, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.5f).margins(a, r = 6))
-            addView(seqStartEt, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f).margins(a, r = 6))
-            addView(padSp, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
-            gone(true)
-        }
 
-        val dateOpts = arrayOf(
+        val padOpts = listOf("1", "01 (2)", "001 (3)", "0001 (4)")
+        val dateOpts = listOf(
             t("Date: None", "التاريخ: بدون"),
             t("Date prefix (YYYY-MM-DD_)", "بادئة تاريخ (YYYY-MM-DD_)"),
             t("Date suffix (_YYYY-MM-DD)", "لاحقة تاريخ (_YYYY-MM-DD)")
         )
-        val dateSp = Spinner(a).apply {
-            adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item, dateOpts)
-        }
-
-        val caseOpts = arrayOf(
+        val caseOpts = listOf(
             t("Case: Unchanged", "الأحرف: بدون تغيير"),
             t("lowercase", "أحرف صغيرة (lowercase)"),
             t("UPPERCASE", "أحرف كبيرة (UPPERCASE)"),
             t("Title Case", "حرف كبير أول كل كلمة")
         )
-        val caseSp = Spinner(a).apply {
-            adapter = ArrayAdapter(a, android.R.layout.simple_spinner_dropdown_item, caseOpts)
-        }
 
         val previewTitle = a.label(t("Preview", "معاينة"), 14f, C.GREEN, true).apply { setPadding(0, a.dp(10), 0, a.dp(4)) }
         val previewBox = LinearLayout(a).apply { orientation = LinearLayout.VERTICAL }
 
-        root.addView(findEt, lp().margins(a, b = 6))
-        root.addView(replEt, lp().margins(a, b = 4))
-        root.addView(ignoreCaseCb)
-        root.addView(seqCb)
-        root.addView(seqRow, lp().margins(a, tp = 6))
-        root.addView(dateSp, lp().margins(a, tp = 6))
-        root.addView(caseSp, lp().margins(a, tp = 6))
-        root.addView(previewTitle)
-        root.addView(previewBox)
-
         fun computeNames(): List<Pair<File, String>> {
             val find = findEt.text.toString()
             val repl = replEt.text.toString()
-            val ic = ignoreCaseCb.isChecked
-            val useSeq = seqCb.isChecked
             val prefix = seqPrefixEt.text.toString()
             val start = seqStartEt.text.toString().toIntOrNull() ?: 1
-            val pad = padSp.selectedItemPosition + 1
-            val dateMode = dateSp.selectedItemPosition
-            val caseMode = caseSp.selectedItemPosition
+            val pad = padIdx + 1
 
             return sorted.mapIndexed { idx, f ->
                 val isDir = f.isDirectory
-                var base = if (isDir) f.name else f.nameWithoutExtension
-                val ext = if (isDir || !f.name.contains('.') || f.name.startsWith('.')) "" else "." + f.extension
+                val hasExt = !isDir && f.name.contains('.') && !f.name.startsWith('.')
+                var base = if (hasExt) f.nameWithoutExtension else f.name
+                val ext = if (hasExt) "." + f.extension else ""
 
                 if (useSeq) {
                     val num = (start + idx).toString().padStart(pad, '0')
                     base = "$prefix$num"
                 } else if (find.isNotEmpty()) {
-                    base = base.replace(find, repl, ignoreCase = ic)
+                    base = base.replace(find, repl, ignoreCase = ignoreCase)
                 }
 
-                if (dateMode != 0) {
+                if (dateIdx != 0) {
                     val ds = df.format(Date(f.lastModified()))
-                    base = if (dateMode == 1) "${ds}_$base" else "${base}_$ds"
+                    base = if (dateIdx == 1) "${ds}_$base" else "${base}_$ds"
                 }
 
-                base = when (caseMode) {
+                base = when (caseIdx) {
                     1 -> base.lowercase()
                     2 -> base.uppercase()
                     3 -> base.split(Regex("(?<=\\s)|(?=\\s)|(?<=_)|(?=_)|(?<=-)|(?=-)")).joinToString("") { part ->
@@ -231,6 +217,78 @@ object BatchRename {
             previewTitle.text = if (conflicts > 0) t("Preview ($conflicts conflicts)", "معاينة ($conflicts تعارض)") else t("Preview (${pairs.size} items)", "معاينة (${pairs.size} عنصر)")
         }
 
+        fun pickerChip(title: String, value: () -> String, opts: List<String>, selected: () -> Int, onPick: (Int) -> Unit): TextView {
+            val tv = a.label(value(), 13f, C.TEXT).apply {
+                background = a.ripple(a.round(C.CARD_ELEVATED, 12, C.LINE))
+                setPadding(a.dp(12), a.dp(10), a.dp(12), a.dp(10))
+                isClickable = true
+            }
+            tv.setOnClickListener {
+                SahlUi.sahlChoiceSheet(a, title, opts.toTypedArray(), selected()) { idx ->
+                    onPick(idx)
+                    tv.text = value()
+                    refreshPreview()
+                }
+            }
+            return tv
+        }
+
+        val padChip = pickerChip(t("Digits", "عدد الخانات"), { padOpts[padIdx] }, padOpts, { padIdx }) { padIdx = it }
+        val dateChip = pickerChip(t("Date", "التاريخ"), { dateOpts[dateIdx] }, dateOpts, { dateIdx }) { dateIdx = it }
+        val caseChip = pickerChip(t("Letter case", "حالة الأحرف"), { caseOpts[caseIdx] }, caseOpts, { caseIdx }) { caseIdx = it }
+
+        val seqRow = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            addView(seqPrefixEt, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1.4f).apply { marginEnd = a.dp(6) })
+            addView(seqStartEt, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 0.7f).apply { marginEnd = a.dp(6) })
+            addView(padChip, lp(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f))
+            gone(true)
+        }
+
+        val ignoreCaseRow = SahlUi.SahlToggleRow(a, t("Ignore case", "تجاهل حالة الأحرف"), true) { on ->
+            ignoreCase = on; refreshPreview()
+        }
+        val seqToggleRow = SahlUi.SahlToggleRow(a, t("Sequential numbering", "ترقيم تسلسلي"), false) { on ->
+            useSeq = on
+            seqRow.gone(!on)
+            findEt.isEnabled = !on
+            replEt.isEnabled = !on
+            refreshPreview()
+        }
+
+        // Quick presets strip (Wave 3)
+        val presetRow = LinearLayout(a).apply {
+            orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL
+            fun presetBtn(lbl: String, action: () -> Unit) = a.label(lbl, 12f, C.GREEN, true).apply {
+                background = a.ripple(a.round(C.SEL, 14, C.LINE))
+                setPadding(a.dp(10), a.dp(6), a.dp(10), a.dp(6))
+                isClickable = true
+                setOnClickListener { action(); refreshPreview() }
+            }
+            addView(presetBtn(t("Clean spaces", "تنظيف المسافات")) {
+                useSeq = false; seqToggleRow.isChecked = false; seqRow.gone(true)
+                findEt.isEnabled = true; replEt.isEnabled = true
+                findEt.setText(" "); replEt.setText("_")
+            }, lp(LinearLayout.LayoutParams.WRAP_CONTENT).apply { marginEnd = a.dp(6) })
+            addView(presetBtn(t("Date + 001", "تاريخ + 001")) {
+                useSeq = true; seqToggleRow.isChecked = true; seqRow.gone(false)
+                findEt.isEnabled = false; replEt.isEnabled = false
+                dateIdx = 1; dateChip.text = dateOpts[1]
+                padIdx = 2; padChip.text = padOpts[2]
+            }, lp(LinearLayout.LayoutParams.WRAP_CONTENT))
+        }
+
+        root.addView(presetRow, lp().margins(a, b = 8))
+        root.addView(findEt, lp().margins(a, b = 6))
+        root.addView(replEt, lp().margins(a, b = 4))
+        root.addView(ignoreCaseRow)
+        root.addView(seqToggleRow)
+        root.addView(seqRow, lp().margins(a, tp = 6))
+        root.addView(dateChip, lp().margins(a, tp = 6))
+        root.addView(caseChip, lp().margins(a, tp = 6))
+        root.addView(previewTitle)
+        root.addView(previewBox)
+
         val watcher = object : TextWatcher {
             override fun beforeTextChanged(s: CharSequence?, st: Int, c: Int, a2: Int) {}
             override fun onTextChanged(s: CharSequence?, st: Int, b: Int, c: Int) {}
@@ -240,20 +298,6 @@ object BatchRename {
         replEt.addTextChangedListener(watcher)
         seqPrefixEt.addTextChangedListener(watcher)
         seqStartEt.addTextChangedListener(watcher)
-        ignoreCaseCb.setOnCheckedChangeListener { _, _ -> refreshPreview() }
-        seqCb.setOnCheckedChangeListener { _, on ->
-            seqRow.gone(!on)
-            findEt.isEnabled = !on
-            replEt.isEnabled = !on
-            refreshPreview()
-        }
-        val selListener = object : AdapterView.OnItemSelectedListener {
-            override fun onItemSelected(p: AdapterView<*>?, v: View?, pos: Int, id: Long) = refreshPreview()
-            override fun onNothingSelected(p: AdapterView<*>?) {}
-        }
-        padSp.onItemSelectedListener = selListener
-        dateSp.onItemSelectedListener = selListener
-        caseSp.onItemSelectedListener = selListener
 
         refreshPreview()
 

@@ -7,6 +7,7 @@ import android.content.Intent
 import android.media.MediaScannerConnection
 import android.net.Uri
 import android.os.Environment
+import android.util.AtomicFile
 import android.webkit.MimeTypeMap
 import androidx.core.content.FileProvider
 import org.json.JSONArray
@@ -81,10 +82,29 @@ object Fs {
         a.startActivity(Intent.createChooser(i, t("Share", "مشاركة")))
     }
 
-    /** A safe file name: no folders, no hidden or control characters. */
+    /** A safe file name: no folders, no hidden/control chars, FAT32-safe trailing chars, and <= 240 UTF-8 bytes. */
     fun cleanName(raw: String): String {
-        var n = raw.substringAfterLast('/').substringAfterLast('\\').filter { it >= ' ' && it !in "<>:\"|?*" }.trim().trimStart('.')
-        if (n.length > 120) { val ext = n.substringAfterLast('.', ""); n = n.take(110) + if (ext.isNotEmpty() && ext.length < 8) ".$ext" else "" }
+        var n = raw.substringAfterLast('/').substringAfterLast('\\')
+            .filter { it >= ' ' && it !in "<>:\"|?*" }
+            .trim()
+            .trimStart('.')
+            .trimEnd('.', ' ')
+        if (n.isEmpty()) return "file"
+        val ext = if ('.' in n) n.substringAfterLast('.', "") else ""
+        val keepExt = if (ext.isNotEmpty() && ext.length < 10 && ext.toByteArray(Charsets.UTF_8).size <= 24) ".$ext" else ""
+        val base = if (keepExt.isNotEmpty()) n.dropLast(keepExt.length) else n
+        if (n.length > 120 || n.toByteArray(Charsets.UTF_8).size > 240) {
+            val maxBytes = 240 - keepExt.toByteArray(Charsets.UTF_8).size
+            val sb = StringBuilder()
+            var bytes = 0
+            for (ch in base) {
+                if (sb.length >= 110) break
+                val cb = ch.toString().toByteArray(Charsets.UTF_8).size
+                if (bytes + cb > maxBytes) break
+                sb.append(ch); bytes += cb
+            }
+            n = (sb.toString().trimEnd('.', ' ').ifEmpty { "file" }) + keepExt
+        }
         return n.ifEmpty { "file" }
     }
 
@@ -257,11 +277,11 @@ object Fs {
                     return false
                 }
                 if (!swapReplace(tmp, b)) return false
-                if (deleteSrc) a.delete()
+                if (deleteSrc && !a.delete()) return false
                 return true
             }
             if (!copyFileToDest(a, b)) return false
-            if (deleteSrc) a.delete()
+            if (deleteSrc && !a.delete()) return false
             return true
         }
 
@@ -278,8 +298,8 @@ object Fs {
                     if (isSymlink(child)) continue
                     if (!copyAny(child, File(b, child.name), deleteSrc)) allOk = false
                 }
-                if (deleteSrc && allOk && !isCancelled() && (a.listFiles()?.isEmpty() != false)) {
-                    a.delete()
+                if (deleteSrc && allOk && !isCancelled()) {
+                    if (a.listFiles()?.isNotEmpty() == true || !a.delete()) allOk = false
                 }
                 return allOk && !isCancelled()
             }
@@ -332,7 +352,7 @@ object Fs {
                         ok = false
                         continue
                     }
-                    if (move) s.deleteRecursively()
+                    if (move && !s.deleteRecursively()) ok = false
                     continue
                 }
 
@@ -372,45 +392,57 @@ object Trash {
 
     class Item(val file: File, val from: String, val at: Long)
 
+    private fun metaFile(id: String) = File(dir, ".meta_$id")
+    private fun idOf(file: File): String? = file.name.substringBefore('_').takeIf { it.matches(Regex("[0-9a-fA-F-]{36}")) }
+
     private fun ensure() { dir.mkdirs(); File(dir.parentFile, ".nomedia").let { if (!it.exists()) it.createNewFile() } }
 
     fun put(f: File): Boolean {
         ensure()
         val now = System.currentTimeMillis()
-        val target = File(dir, "${now}_${f.name}")
+        val id = UUID.randomUUID().toString()
+        val target = File(dir, "${id}_${Fs.cleanName(f.name)}")
+        val meta = metaFile(id)
+        if (!writeAtomic(meta, JSONObject().put("name", target.name).put("from", f.absolutePath).put("at", now).toString())) return false
         val ok = f.renameTo(target) || run {
-            // other storage (USB / SD): copy (not move) into a private temp folder, verify rename into place, THEN delete source and temp
+            val needed = Fs.sizeOf(f)
+            val avail = dir.usableSpace
+            if (avail > 0L && needed > avail - 16L * 1024 * 1024) return@run false
             val tmp = File(dir, ".tmp_${now}_${UUID.randomUUID().toString().take(8)}").apply { mkdirs() }
-            val copied = Fs.transfer(listOf(f), tmp, move = false) { _, _ -> }
-            if (!copied) {
-                tmp.deleteRecursively()
-                false
-            } else {
+            try {
+                val copied = Fs.transfer(listOf(f), tmp, move = false) { _, _ -> }
+                if (!copied) return@run false
                 val staged = File(tmp, f.name)
-                val renamed = staged.exists() && staged.renameTo(target)
-                if (renamed) {
-                    f.deleteRecursively()
-                    tmp.deleteRecursively()
-                    true
-                } else {
-                    false
+                if (!staged.exists() || !staged.renameTo(target)) return@run false
+                if (!f.deleteRecursively()) {
+                    target.deleteRecursively()
+                    return@run false
                 }
+                true
+            } finally {
+                tmp.deleteRecursively()
             }
         }
         if (ok) synchronized(lock) {
             val all = readIndexUnsafe().toMutableList()
-            all.add(0, Item(target, f.absolutePath, now))
-            rewriteUnsafe(all)
-        }
+            if (all.none { it.file == target }) all.add(0, Item(target, f.absolutePath, now))
+            if (!rewriteUnsafe(all)) return false
+        } else meta.delete()
         return ok
     }
 
+    private fun writeAtomic(file: File, text: String): Boolean = try {
+        val atomic = AtomicFile(file)
+        val out = atomic.startWrite()
+        try { out.write(text.toByteArray(Charsets.UTF_8)); atomic.finishWrite(out) }
+        catch (e: Exception) { atomic.failWrite(out); throw e }
+        true
+    } catch (_: Exception) { false }
+
     private fun readIndexUnsafe(): List<Item> {
-        if (!index.exists()) return emptyList()
-        val raw = try { index.readText() } catch (_: Exception) { return emptyList() }
+        val raw = try { if (index.exists()) index.readText() else "" } catch (_: Exception) { "" }
         val trimmed = raw.trim()
-        if (trimmed.isEmpty()) return emptyList()
-        return if (trimmed.startsWith("[")) {
+        val indexed = if (trimmed.isEmpty()) emptyList() else if (trimmed.startsWith("[")) {
             try {
                 val arr = JSONArray(trimmed)
                 (0 until arr.length()).mapNotNull { i ->
@@ -432,50 +464,73 @@ object Trash {
                 if (!f.exists()) null else Item(f, p[1], p[2].toLongOrNull() ?: 0)
             }.sortedByDescending { it.at }
         }
+        val known = indexed.map { it.file.absolutePath }.toHashSet()
+        val recovered = dir.listFiles().orEmpty().filter { it.name.startsWith(".meta_") }.mapNotNull { meta ->
+            try {
+                val o = JSONObject(meta.readText())
+                val f = File(dir, o.getString("name"))
+                if (f.exists() && f.absolutePath !in known) Item(f, o.optString("from"), o.optLong("at")) else null
+            } catch (_: Exception) { null }
+        }
+        return (indexed + recovered).distinctBy { it.file.absolutePath }.sortedByDescending { it.at }
     }
 
     fun items(): List<Item> = synchronized(lock) { readIndexUnsafe() }
 
-    private fun rewriteUnsafe(keep: List<Item>) {
+    private fun rewriteUnsafe(keep: List<Item>): Boolean {
         ensure()
         val arr = JSONArray()
         keep.forEach {
             arr.put(JSONObject().put("name", it.file.name).put("from", it.from).put("at", it.at))
         }
-        val tmp = File(dir, ".index.tmp")
-        tmp.writeText(arr.toString())
-        if (!tmp.renameTo(index)) {
-            index.writeText(arr.toString())
-            tmp.delete()
-        }
+        return writeAtomic(index, arr.toString())
     }
 
-    fun restore(it: Item): Boolean {
-        val orig = File(it.from); orig.parentFile?.mkdirs()
-        val target = if (orig.exists()) Fs.freeName(orig.parentFile!!, orig.name) else orig
+    fun restore(it: Item): Boolean = restoreWithResult(it) != null
+
+    fun restoreWithResult(it: Item): File? {
+        if (it.from.isBlank()) return null
+        val orig = File(it.from)
+        val parent = orig.parentFile ?: return null
+        parent.mkdirs()
+        val target = if (orig.exists()) Fs.freeName(parent, orig.name) else orig
         var ok = it.file.renameTo(target)
         if (!ok) {
             if (Fs.copyVerified(it.file, target)) {
-                it.file.deleteRecursively()
-                ok = true
+                ok = it.file.deleteRecursively()
+                if (!ok) target.deleteRecursively()
             } else {
                 target.deleteRecursively()
                 ok = false
             }
         }
-        if (ok) synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { x -> x.file != it.file }) }
-        return ok
+        if (ok) synchronized(lock) {
+            val updated = readIndexUnsafe().filter { x -> x.file != it.file }
+            if (!rewriteUnsafe(updated)) {
+                if (!target.renameTo(it.file)) Fs.copyVerified(target, it.file)
+                return null
+            }
+            idOf(it.file)?.let { id -> metaFile(id).delete() }
+        }
+        return if (ok) target else null
     }
 
     fun purge(it: Item) {
-        it.file.deleteRecursively()
-        synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { x -> x.file != it.file }) }
+        if (!it.file.deleteRecursively()) return
+        synchronized(lock) {
+            val updated = readIndexUnsafe().filter { x -> x.file != it.file }
+            if (rewriteUnsafe(updated)) idOf(it.file)?.let { id -> metaFile(id).delete() }
+        }
     }
 
     fun emptyAll() {
         val all = synchronized(lock) { readIndexUnsafe() }
-        all.forEach { it.file.deleteRecursively() }
-        synchronized(lock) { rewriteUnsafe(emptyList()) }
+        val kept = all.filterNot { item ->
+            val removed = item.file.deleteRecursively()
+            if (removed) idOf(item.file)?.let { metaFile(it).delete() }
+            removed
+        }
+        synchronized(lock) { rewriteUnsafe(kept) }
     }
 
     fun size() = items().sumOf { Fs.sizeOf(it.file) }
@@ -485,8 +540,9 @@ object Trash {
         val limit = System.currentTimeMillis() - days * 86_400_000L
         val all = items(); val old = all.filter { it.at < limit }
         if (old.isEmpty()) return
-        old.forEach { it.file.deleteRecursively() }
-        val oldFiles = old.map { it.file }.toSet()
+        val removed = old.filter { it.file.deleteRecursively() }
+        removed.forEach { idOf(it.file)?.let { id -> metaFile(id).delete() } }
+        val oldFiles = removed.map { it.file }.toSet()
         synchronized(lock) { rewriteUnsafe(readIndexUnsafe().filter { it.file !in oldFiles }) }
     }
 }

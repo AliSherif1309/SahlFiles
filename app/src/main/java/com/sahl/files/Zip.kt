@@ -83,15 +83,15 @@ object Zip {
     private fun openRar(f: File, password: String?): Archive =
         if (!password.isNullOrEmpty()) Archive(f, password) else Archive(f)
 
-    fun list(f: File, password: String? = null): List<Entry> {
+    fun list(f: File, password: String? = null, maxEntries: Int = MAX_ENTRIES): List<Entry> {
         val ext = f.extension.lowercase()
         return when {
             ext in zipExts -> {
                 openZip4j(f, password).use { zf ->
                     val headers = zf.fileHeaders
+                    if (headers.size > maxEntries) throw ArchiveLimitException("Archive exceeds max entry count ($maxEntries)")
                     if (headers.any { it.isEncrypted } && password.isNullOrEmpty()) throw PasswordRequiredException()
                     if (!password.isNullOrEmpty() && headers.any { it.isEncrypted && !it.isDirectory }) {
-                        // Verify password on first encrypted file entry
                         val first = headers.first { it.isEncrypted && !it.isDirectory }
                         try {
                             zf.getInputStream(first).use { it.read(ByteArray(64)) }
@@ -110,6 +110,7 @@ object Zip {
                         val out = ArrayList<Entry>()
                         while (true) {
                             val e = sz.nextEntry ?: break
+                            if (out.size >= maxEntries) throw ArchiveLimitException("Archive exceeds max entry count ($maxEntries)")
                             out.add(Entry(e.name, e.size.coerceAtLeast(0L), e.isDirectory))
                         }
                         out
@@ -122,7 +123,9 @@ object Zip {
                 try {
                     openRar(f, password).use { arc ->
                         if (arc.isEncrypted && password.isNullOrEmpty()) throw PasswordRequiredException()
-                        arc.fileHeaders.map { fh ->
+                        val headers = arc.fileHeaders
+                        if (headers.size > maxEntries) throw ArchiveLimitException("Archive exceeds max entry count ($maxEntries)")
+                        headers.map { fh ->
                             Entry(fh.fileName.replace('\\', '/'), fh.fullUnpackSize.coerceAtLeast(0L), fh.isDirectory, fh.isEncrypted)
                         }
                     }
@@ -135,6 +138,8 @@ object Zip {
                     val out = ArrayList<Entry>()
                     while (true) {
                         val e = tar.nextEntry ?: break
+                        if (e.isSymbolicLink || e.isLink) continue
+                        if (out.size >= maxEntries) throw ArchiveLimitException("Archive exceeds max entry count ($maxEntries)")
                         out.add(Entry(e.name, e.size.coerceAtLeast(0L), e.isDirectory))
                     }
                     out
@@ -296,6 +301,7 @@ object Zip {
                 openTarStream(f).use { tar ->
                     while (!isCancelled()) {
                         val e = tar.nextEntry ?: break
+                        if (e.isSymbolicLink || e.isLink) continue
                         if (only != null && e.name !in only) continue
                         checkEntryLimit()
                         val out = safeEntryFile(dest, e.name) ?: continue
@@ -325,11 +331,19 @@ object Zip {
 
     /** Extracts a single entry to app cache for quick preview. */
     fun extractSingleToCache(c: Context, f: File, entryName: String, password: String? = null): File? {
-        val dir = File(c.cacheDir, "archive_preview/${f.name.hashCode()}").apply { mkdirs() }
+        val key = try { "${f.canonicalPath}|${f.lastModified()}" } catch (_: Exception) { f.absolutePath }
+        val bucket = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(key.toByteArray()).take(8).joinToString("") { "%02x".format(it) }
+        val dir = File(c.cacheDir, "archive_preview/$bucket").apply { mkdirs() }
         val expected = safeEntryFile(dir, entryName) ?: return null
         if (expected.exists() && expected.isFile) expected.delete()
         val n = extract(f, dir, only = setOf(entryName), password = password) { _, _ -> }
         return if (n > 0 && expected.exists()) expected else null
+    }
+
+    /** Removes all extracted archive preview temp files from app cache. */
+    fun purgePreviewCache(c: Context) {
+        try { File(c.cacheDir, "archive_preview").deleteRecursively() } catch (_: Exception) {}
     }
 
     /** Puts [src] (files and folders) into one new zip [target], optionally AES-256 encrypted. */
@@ -391,41 +405,47 @@ object Zip {
             return
         }
 
-        ZipOutputStream(target.outputStream().buffered(256 * 1024), Charsets.UTF_8).use { z ->
-            for (s in src) {
-                if (isCancelled()) return
-                if (Fs.isSymlink(s)) continue
-                if (s.isDirectory) {
-                    val base = s.parentFile?.absolutePath?.length?.plus(1) ?: 0
-                    for (f in safeWalk(s)) {
-                        if (isCancelled()) return
-                        if (Fs.isSymlink(f)) continue
-                        if ((try { f.canonicalPath } catch (_: Exception) { f.absolutePath }) == targetCanon) continue
-                        val rel = f.absolutePath.substring(base) + if (f.isDirectory) "/" else ""
-                        z.putNextEntry(ZipEntry(rel).apply { time = f.lastModified() })
-                        if (f.isFile) f.inputStream().use { i ->
+        var completed = false
+        try {
+            ZipOutputStream(target.outputStream().buffered(256 * 1024), Charsets.UTF_8).use { z ->
+                for (s in src) {
+                    if (isCancelled()) return
+                    if (Fs.isSymlink(s)) continue
+                    if (s.isDirectory) {
+                        val base = s.parentFile?.absolutePath?.length?.plus(1) ?: 0
+                        for (f in safeWalk(s)) {
+                            if (isCancelled()) return
+                            if (Fs.isSymlink(f)) continue
+                            if ((try { f.canonicalPath } catch (_: Exception) { f.absolutePath }) == targetCanon) continue
+                            val rel = f.absolutePath.substring(base) + if (f.isDirectory) "/" else ""
+                            z.putNextEntry(ZipEntry(rel).apply { time = f.lastModified() })
+                            if (f.isFile) f.inputStream().use { i ->
+                                while (true) {
+                                    waitIfPaused()
+                                    if (isCancelled()) return
+                                    val n = i.read(buf); if (n < 0) break
+                                    z.write(buf, 0, n); done += n; tick(f.name, done)
+                                }
+                            }
+                            z.closeEntry()
+                        }
+                    } else {
+                        z.putNextEntry(ZipEntry(s.name).apply { time = s.lastModified() })
+                        s.inputStream().use { i ->
                             while (true) {
                                 waitIfPaused()
                                 if (isCancelled()) return
                                 val n = i.read(buf); if (n < 0) break
-                                z.write(buf, 0, n); done += n; tick(f.name, done)
+                                z.write(buf, 0, n); done += n; tick(s.name, done)
                             }
                         }
                         z.closeEntry()
                     }
-                } else {
-                    z.putNextEntry(ZipEntry(s.name).apply { time = s.lastModified() })
-                    s.inputStream().use { i ->
-                        while (true) {
-                            waitIfPaused()
-                            if (isCancelled()) return
-                            val n = i.read(buf); if (n < 0) break
-                            z.write(buf, 0, n); done += n; tick(s.name, done)
-                        }
-                    }
-                    z.closeEntry()
                 }
+                completed = !isCancelled()
             }
+        } finally {
+            if (!completed) try { target.delete() } catch (_: Exception) {}
         }
     }
 }

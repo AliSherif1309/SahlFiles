@@ -1,17 +1,15 @@
-name: Build and release Sahl Files
+name: Manual Debug Validation (Sahl Files)
+
+# Auto-push CI is intentionally disabled to preserve free-tier Actions quota;
+# use manual-release.yml for signed releases and this workflow for on-demand debug checks.
 on:
-  push:
-    branches: [main]
-  pull_request:
-    branches: [main]
   workflow_dispatch:
+
 permissions:
   contents: read
+
 jobs:
   validate:
-    if: github.event_name == 'pull_request'
-    permissions:
-      contents: read
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -22,47 +20,6 @@ jobs:
       - uses: gradle/actions/setup-gradle@v4
         with:
           gradle-version: "8.9"
-      - name: Validate debug build
-        run: gradle testDebugUnitTest lintDebug assembleDebug --no-daemon
-  build:
-    if: github.event_name != 'pull_request'
-    permissions:
-      contents: write
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v4
-      - name: Restore signing key
-        env:
-          KEYSTORE_B64: ${{ secrets.KEYSTORE_B64 }}
-        run: |
-          if [ -z "$KEYSTORE_B64" ]; then echo "::error::Add the KEYSTORE_B64 and KEYSTORE_PASS secrets first"; exit 1; fi
-          echo "$KEYSTORE_B64" | base64 -d > $RUNNER_TEMP/release.keystore
-          echo "KEYSTORE_FILE=$RUNNER_TEMP/release.keystore" >> $GITHUB_ENV
-      - uses: actions/setup-java@v4
-        with:
-          distribution: temurin
-          java-version: 17
-      - uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: "8.9"
-      - name: Build
-        run: |
-          set -o pipefail
-          gradle assembleRelease --no-daemon 2>&1 | tee build.log || {
-            grep -E "^e: |error:|What went wrong|Lint found|Error:" -A2 build.log | head -40 | while IFS= read -r l; do echo "::error::$l"; done
-            exit 1; }
-        env:
-          KEYSTORE_PASS: ${{ secrets.KEYSTORE_PASS }}
-      - name: Name the APK and notes
-        env:
-          MSG: ${{ github.event.head_commit.message }}
-        run: |
-          cp app/build/outputs/apk/release/*.apk SahlFiles-v1.${{ github.run_number }}.apk
-          printf '%s\n' "$MSG" | head -n 1 > notes.txt
-      - uses: softprops/action-gh-release@v2
-        with:
-          tag_name: v1.${{ github.run_number }}
-          name: Sahl Files v1.${{ github.run_number }}
-          body_path: notes.txt
-          files: SahlFiles-v1.${{ github.run_number }}.apk
-          make_latest: true
+          cache-disabled: true
+      - name: Run unit tests & debug build
+        run: gradle testDebugUnitTest assembleDebug --no-daemon --console=plain

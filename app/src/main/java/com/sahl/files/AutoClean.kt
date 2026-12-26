@@ -11,9 +11,12 @@ import android.app.job.JobService
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import java.util.concurrent.ConcurrentHashMap
+import java.util.concurrent.atomic.AtomicBoolean
 
 /** Scheduled cleaning: runs on its own (daily or weekly, only while charging) and reports what it freed. */
 class AutoClean : JobService() {
+    private val running = ConcurrentHashMap<JobParameters, AtomicBoolean>()
     companion object {
         private const val JOB = 77
         fun prefs(c: Context) = c.getSharedPreferences("cleaner", 0)
@@ -36,27 +39,35 @@ class AutoClean : JobService() {
     }
 
     override fun onStartJob(p: JobParameters): Boolean {
+        val stop = AtomicBoolean(false)
+        running[p] = stop
         Thread {
             var freed = 0L; var cache = 0L
             try {
                 if (Fs.hasAccess()) {
-                    val found = CleanEngine.scan(this, quick = true).filter { it.checked }
-                    freed = CleanEngine.clean(found, forever = false).first
-                    Trash.autoClean()
+                    val found = CleanEngine.scan(this, quick = true, stop = { stop.get() }).filter { it.checked }
+                    if (!stop.get()) freed = CleanEngine.clean(found, forever = false, stop = { stop.get() }).first
+                    if (!stop.get()) Trash.autoClean()
                 }
-                if (caches(this) && Sh.granted()) {
+                if (!stop.get() && caches(this) && Sh.granted()) {
                     cache = if (Sh.usageAccess(this)) Sh.appCaches(this).sumOf { it.cache } else 0L
-                    if (!Sh.clearAllCaches()) cache = 0
+                    if (!stop.get() && !Sh.clearAllCaches()) cache = 0
                 }
             } catch (_: Exception) {}
             val total = freed + cache
-            if (total > 1024 * 1024) notify(total)
-            jobFinished(p, false)
+            running.remove(p)
+            if (!stop.get()) {
+                if (total > 1024 * 1024) notify(total)
+                jobFinished(p, false)
+            }
         }.start()
         return true
     }
 
-    override fun onStopJob(p: JobParameters) = true
+    override fun onStopJob(p: JobParameters): Boolean {
+        running.remove(p)?.set(true)
+        return true
+    }
 
     private fun notify(bytes: Long) {
         val nm = getSystemService(NotificationManager::class.java)

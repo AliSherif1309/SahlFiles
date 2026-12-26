@@ -48,6 +48,9 @@ class ViewerActivity : Activity() {
         private val video = setOf("mp4", "mkv", "webm", "3gp", "m4v", "mov")
         private val audio = setOf("mp3", "m4a", "ogg", "wav", "flac", "aac", "opus", "amr")
 
+        const val EXTRA_VAULT_ID = "vault_entry_id"
+        const val EXTRA_VAULT_NAME = "vault_entry_name"
+
         fun kind(f: File): String? = when (f.extension.lowercase()) {
             in text -> "text"; in html -> "html"; in image -> "image"; in video -> "video"; in audio -> "audio"; "pdf" -> "pdf"
             else -> if (f.extension.isEmpty() && f.length() in 1..2_000_000 && looksText(f)) "text" else null
@@ -76,6 +79,26 @@ class ViewerActivity : Activity() {
     override fun onCreate(b: Bundle?) {
         super.onCreate(b)
         C.init(this)
+        val vaultId = intent.getStringExtra(EXTRA_VAULT_ID)
+        val vaultName = intent.getStringExtra(EXTRA_VAULT_NAME)
+        if (vaultId != null && vaultName != null) {
+            window.addFlags(android.view.WindowManager.LayoutParams.FLAG_SECURE)
+            title = label(vaultName, 17f, C.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(8), 0, dp(8), 0) }
+            val bar = LinearLayout(this).apply {
+                orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL; setPadding(dp(6), dp(8), dp(6), dp(4))
+                addView(iconResBtn(R.drawable.ic_sahl_back, C.TEXT) { finish() })
+                addView(title, lp(0, WRAP_CONTENT, 1f))
+            }
+            body = FrameLayout(this)
+            val root = LinearLayout(this).apply {
+                orientation = LinearLayout.VERTICAL
+                addView(bar); addView(body, lp(h = 0, weight = 1f))
+            }
+            setContentView(root)
+            root.applySafeInsets(includeIme = true)
+            showVaultInMemory(vaultId, vaultName)
+            return
+        }
         file = File(intent.getStringExtra("path") ?: run { finish(); return })
         title = label("", 17f, C.TEXT, true).apply { maxLines = 1; ellipsize = TextUtils.TruncateAt.MIDDLE; setPadding(dp(8), 0, dp(8), 0) }
         val bar = LinearLayout(this).apply {
@@ -98,6 +121,56 @@ class ViewerActivity : Activity() {
         setContentView(root)
         root.applySafeInsets(includeIme = true)
         show(file)
+    }
+
+    /** Zero-leak Vault viewer: decrypts into RAM only, never writes plaintext to cacheDir. */
+    private fun showVaultInMemory(vaultId: String, vaultName: String) {
+        body.removeAllViews()
+        body.addView(android.widget.ProgressBar(this), FrameLayout.LayoutParams(WRAP_CONTENT, WRAP_CONTENT, Gravity.CENTER))
+        val ext = vaultName.substringAfterLast('.', "").lowercase()
+        val appCtx = applicationContext
+        ioPool.execute {
+            val bytes = Vault.readBytesInMemory(appCtx, vaultId)
+            if (bytes == null) {
+                main.post { if (!isFinishing) { toast(t("Could not decrypt file", "تعذّر فك تشفير الملف")); finish() } }
+                return@execute
+            }
+            if (ext in image) {
+                val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size, opts)
+                val maxDim = 2048
+                var sample = 1
+                while (opts.outWidth / sample > maxDim || opts.outHeight / sample > maxDim) sample *= 2
+                val bmp = android.graphics.BitmapFactory.decodeByteArray(bytes, 0, bytes.size,
+                    android.graphics.BitmapFactory.Options().apply { inSampleSize = sample })
+                bytes.fill(0)
+                main.post {
+                    if (isFinishing) { bmp?.recycle(); return@post }
+                    body.removeAllViews()
+                    if (bmp == null) { toast(t("Could not decode image", "تعذّر عرض الصورة")); finish(); return@post }
+                    body.addView(ImageView(this).apply {
+                        setImageBitmap(bmp)
+                        scaleType = ImageView.ScaleType.FIT_CENTER
+                    }, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                }
+            } else {
+                val textStr = String(bytes, 0, minOf(bytes.size, 2 * 1024 * 1024), Charsets.UTF_8)
+                bytes.fill(0)
+                main.post {
+                    if (isFinishing) return@post
+                    body.removeAllViews()
+                    val sv = ScrollView(this).apply {
+                        setPadding(dp(16), dp(12), dp(16), dp(24))
+                        addView(TextView(this@ViewerActivity).apply {
+                            text = textStr; textSize = 14f; setTextColor(C.TEXT)
+                            typeface = android.graphics.Typeface.MONOSPACE
+                            setTextIsSelectable(true)
+                        })
+                    }
+                    body.addView(sv, FrameLayout.LayoutParams(MATCH_PARENT, MATCH_PARENT))
+                }
+            }
+        }
     }
 
     override fun onConfigurationChanged(newConfig: android.content.res.Configuration) {
@@ -262,7 +335,7 @@ class ViewerActivity : Activity() {
             addView(matchTv)
             addView(iconResBtn(R.drawable.ic_sahl_chevron_start, C.TEXT) { if (hits.isNotEmpty()) { hitIdx--; applySearch(true) } })
             addView(iconResBtn(R.drawable.ic_sahl_chevron_end, C.TEXT) { if (hits.isNotEmpty()) { hitIdx++; applySearch(true) } })
-            addView(iconResBtn(R.drawable.ic_sahl_close, C.TEXT) { searchEt.setText(""); gone(true) })
+            addView(iconResBtn(R.drawable.ic_sahl_close, C.TEXT) { searchEt.setText(""); this@apply.gone(true) })
             gone(true)
         }
 
@@ -573,7 +646,7 @@ class ViewerActivity : Activity() {
                         if (cached != null) iv.setImageBitmap(cached)
                         else {
                             iv.setImageBitmap(null); iv.minimumHeight = (width * 1.4).toInt()
-                            renderPool.execute {
+                            if (!isDestroyed && !renderPool.isShutdown) try { renderPool.execute {
                                 val bmp = synchronized(r) {
                                     if (pdf !== r || pdfTargetWidth != width) return@execute
                                     r.openPage(p).use { pg ->
@@ -599,7 +672,7 @@ class ViewerActivity : Activity() {
                                     pages.put(p, bmp)
                                     main.post { if (iv.tag == renderTag) { iv.minimumHeight = 0; iv.setImageBitmap(bmp) } }
                                 }
-                            }
+                            } } catch (_: java.util.concurrent.RejectedExecutionException) {}
                         }
                         return iv
                     }

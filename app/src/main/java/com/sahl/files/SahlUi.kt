@@ -349,8 +349,8 @@ object SahlUi {
         }
 
         card.setOnApplyWindowInsetsListener { v, insets ->
-            val nav = insets.getInsets(WindowInsets.Type.navigationBars())
-            v.setPadding(a.dp(20), a.dp(20), a.dp(20), a.dp(16) + nav.bottom)
+            val nav = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
+            v.setPadding(a.dp(20) + nav.left, a.dp(20), a.dp(20) + nav.right, a.dp(16) + nav.bottom)
             insets
         }
 
@@ -451,7 +451,7 @@ object SahlUi {
         }
 
         sheet.setOnApplyWindowInsetsListener { v, insets ->
-            val nav = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout())
+            val nav = insets.getInsets(WindowInsets.Type.navigationBars() or WindowInsets.Type.displayCutout() or WindowInsets.Type.ime())
             v.setPadding(a.dp(16) + nav.left, a.dp(10), a.dp(16) + nav.right, a.dp(16) + nav.bottom)
             insets
         }

@@ -85,11 +85,18 @@ class FilesEngineTest {
         val okDotDot = Fs.transfer(listOf(parent), dotDotDst, move = false) { _, _ -> }
         assertFalse("Canonical self-subfolder transfer via '..' must be rejected", okDotDot)
 
-        // Symlink pointing inside parent
+        // Symlink pointing inside parent (may require Developer Mode on Windows)
         val linkDir = File(tmp.root, "link_to_child")
-        Files.createSymbolicLink(linkDir.toPath(), child.toPath())
-        val okSymlink = Fs.transfer(listOf(parent), linkDir, move = false) { _, _ -> }
-        assertFalse("Canonical self-subfolder transfer via symlink must be rejected", okSymlink)
+        val linkCreated = try {
+            Files.createSymbolicLink(linkDir.toPath(), child.toPath())
+            true
+        } catch (_: java.nio.file.FileSystemException) {
+            false
+        }
+        if (linkCreated) {
+            val okSymlink = Fs.transfer(listOf(parent), linkDir, move = false) { _, _ -> }
+            assertFalse("Canonical self-subfolder transfer via symlink must be rejected", okSymlink)
+        }
     }
 
     @Test
@@ -97,7 +104,11 @@ class FilesEngineTest {
         val dir = tmp.newFolder("loop_dir")
         File(dir, "file.bin").writeBytes(ByteArray(42))
         val loopLink = File(dir, "self_loop")
-        Files.createSymbolicLink(loopLink.toPath(), dir.toPath())
+        try {
+            Files.createSymbolicLink(loopLink.toPath(), dir.toPath())
+        } catch (e: java.nio.file.FileSystemException) {
+            org.junit.Assume.assumeNoException("Symlink creation requires privilege on Windows", e)
+        }
 
         assertEquals(42L, Fs.sizeOf(dir))
         assertEquals(1, Fs.countIn(dir))

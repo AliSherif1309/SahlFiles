@@ -27,12 +27,14 @@ android {
     }
     buildTypes {
         getByName("release") {
-            isMinifyEnabled = false
+            isMinifyEnabled = true
+            isShrinkResources = true
+            proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
             if (ks != null) signingConfig = signingConfigs.getByName("sahl")
         }
     }
     buildFeatures { buildConfig = true }
-    lint { checkReleaseBuilds = false; abortOnError = false }
+    lint { checkReleaseBuilds = true; abortOnError = false }
     compileOptions { sourceCompatibility = JavaVersion.VERSION_17; targetCompatibility = JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = "17" }
 }

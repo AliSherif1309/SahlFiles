@@ -79,6 +79,7 @@ class ArchiveActivity : Activity() {
     override fun onDestroy() {
         loadGen.incrementAndGet()
         ioPool.shutdownNow()
+        Zip.purgePreviewCache(applicationContext)
         super.onDestroy()
     }
 

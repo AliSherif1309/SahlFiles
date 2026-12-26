@@ -71,7 +71,42 @@ object CleanEngine {
     // ---------------------------------------------------------------- scanning
 
     private val junkNames = setOf("thumbs.db", ".ds_store", "desktop.ini", ".thumbdata", "ehthumbs.db")
-    private val junkExts = setOf("log", "tmp", "temp", "dmp", "crdownload", "part", "partial")
+    private val safeTempExts = setOf("tmp", "temp", "dmp")
+    private val partialDownloadExts = setOf("crdownload", "part", "partial")
+    private const val ACTIVE_DOWNLOAD_GRACE_MS = 24L * 3600_000L
+
+    /** Classifies junk files and returns (label, defaultChecked). Never auto-checks 0-byte, .log, or active downloads. */
+    internal fun classifyJunk(f: File, size: Long, nowMs: Long, rootPath: String): Pair<String, Boolean>? {
+        val p = f.absolutePath; val name = f.name.lowercase(); val ext = f.extension.lowercase()
+        if (name == ".gitkeep" || name == ".nomedia") return null
+        return when {
+            p.contains("/.thumbnails/") -> t("thumbnail cache", "مصغّرات مؤقتة") to true
+            name in junkNames -> t("system junk", "ملف نظام غير مفيد") to true
+            ext in safeTempExts && !p.startsWith("$rootPath/Android/media/com.whatsapp") -> t("temporary file", "ملف مؤقت") to true
+            ext in partialDownloadExts && (nowMs - f.lastModified()) > ACTIVE_DOWNLOAD_GRACE_MS -> t("abandoned download", "تنزيل غير مكتمل قديم") to false
+            ext == "log" && !p.startsWith("$rootPath/Android/media/com.whatsapp") -> t("log file", "ملف سجل") to false
+            name.startsWith("~$") -> t("Office temp file", "ملف أوفيس مؤقت") to true
+            p.startsWith("$rootPath/LOST.DIR/") -> "LOST.DIR" to true
+            size == 0L && !name.startsWith(".") -> t("empty file", "ملف فارغ") to false
+            name.startsWith(".trashed-") -> t("in gallery trash", "في سلة المعرض") to false
+            else -> null
+        }
+    }
+
+    /** Lower rank = higher priority to keep as the original copy during duplicate triage. */
+    internal fun duplicateKeepPriority(path: String): Int {
+        val p = path.lowercase()
+        return when {
+            "/dcim/" in p -> 0
+            "/pictures/" in p -> 1
+            "/documents/" in p -> 2
+            "/music/" in p || "/movies/" in p -> 3
+            "/download/" in p -> 4
+            "/whatsapp/" in p && "/sent/" in p -> 7
+            "/whatsapp/" in p || "/telegram/" in p -> 6
+            else -> 5
+        }
+    }
 
     /**
      * [quick] = the safe part only (used by auto-clean): leftovers, junk, rules marked "auto", empty folders.
@@ -134,18 +169,9 @@ object CleanEngine {
         status(t("Checking junk files…", "فحص الملفات غير المفيدة…"))
         for ((f, size) in files) {
             if (stop()) return emptyList()
-            val p = f.absolutePath; val name = f.name.lowercase(); val ext = f.extension.lowercase()
-            val junk = when {
-                p.contains("/.thumbnails/") -> t("thumbnail cache", "مصغّرات مؤقتة")
-                name in junkNames -> t("system junk", "ملف نظام غير مفيد")
-                ext in junkExts && !p.startsWith("$r/Android/media/com.whatsapp") -> t("log / temporary", "سجل / مؤقت")
-                name.startsWith("~$") -> t("Office temp file", "ملف أوفيس مؤقت")
-                p.startsWith("$r/LOST.DIR/") -> "LOST.DIR"
-                size == 0L && !name.startsWith(".") -> t("empty file", "ملف فارغ")
-                name.startsWith(".trashed-") -> t("in gallery trash", "في سلة المعرض")
-                else -> null
-            }
-            if (junk != null) { out.add(Found(JUNK, p, size, !name.startsWith(".trashed-"), junk)); continue }
+            val p = f.absolutePath
+            val junk = classifyJunk(f, size, now, r)
+            if (junk != null) { out.add(Found(JUNK, p, size, junk.second, junk.first)); continue }
             if (rules.isNotEmpty()) {
                 val mod = f.lastModified()
                 rules.firstOrNull { it.matches(f, size, mod, now) }?.let { out.add(Found(RULES, p, size, true, it.name)) }
@@ -171,7 +197,7 @@ object CleanEngine {
                         hashed.getOrPut(h) { ArrayList() }.add(f)
                     }
                     for (same in hashed.values.filter { it.size > 1 }) {
-                        val sorted = same.sortedBy { it.lastModified() }
+                        val sorted = same.sortedWith(compareBy<File> { duplicateKeepPriority(it.absolutePath) }.thenBy { it.lastModified() })
                         sorted.forEachIndexed { i, f -> out.add(Found(DUP, f.absolutePath, f.length(), i > 0,
                             if (i == 0) t("original · kept", "الأصل · يُحتفظ به") else t("copy", "نسخة"))) }
                     }
@@ -179,7 +205,7 @@ object CleanEngine {
             }
             // 5–7. large, installers, old downloads
             files.filter { it.second >= 100L * 1024 * 1024 }.sortedByDescending { it.second }.forEach { out.add(Found(LARGE, it.first.absolutePath, it.second, false)) }
-            files.filter { it.first.extension.lowercase() in setOf("apk", "apks", "xapk") }.sortedByDescending { it.second }.forEach { out.add(Found(APK, it.first.absolutePath, it.second, true)) }
+            files.filter { it.first.extension.lowercase() in setOf("apk", "apks", "xapk") }.sortedByDescending { it.second }.forEach { out.add(Found(APK, it.first.absolutePath, it.second, false)) }
             val dl = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS).absolutePath + "/"
             val old = now - 180L * 86_400_000L
             files.filter { it.first.absolutePath.startsWith(dl) && it.first.lastModified() < old }.sortedByDescending { it.second }
@@ -221,15 +247,16 @@ object CleanEngine {
     // ---------------------------------------------------------------- cleaning
 
     /** Removes what is picked. Junk and empty folders are deleted; Android/data leftovers via Shizuku; the rest go to the Recycle bin unless [forever]. */
-    fun clean(list: List<Found>, forever: Boolean, tick: (String, Int) -> Unit = { _, _ -> }): Pair<Long, Int> {
+    fun clean(list: List<Found>, forever: Boolean, stop: () -> Boolean = { false }, tick: (String, Int) -> Unit = { _, _ -> }): Pair<Long, Int> {
         var freed = 0L; var bad = 0
         list.forEachIndexed { i, x ->
+            if (stop()) return freed to bad
             tick(x.file.name, i * 100 / list.size.coerceAtLeast(1))
             val f = x.file
             val ok = when {
-                x.shell -> Sh.run("rm -rf ${Sh.q(x.path)}").first == 0
-                x.section == EMPTY -> f.list()?.isEmpty() != false && f.deleteRecursively()
-                x.section == JUNK -> f.deleteRecursively()
+                x.shell -> Sh.isSafeAndroidDataOrObb(x.path) && Sh.run("rm -rf ${Sh.q(x.path)}").first == 0
+                x.section == EMPTY -> f.list()?.isEmpty() != false && Trash.put(f)
+                x.section == JUNK -> Trash.put(f)
                 forever -> f.deleteRecursively()
                 else -> Trash.put(f)
             }

@@ -53,6 +53,7 @@ class VaultActivity : Activity() {
             lockAsync()
         }
         Vault.backgroundedAt = 0L
+        if (!Vault.unlocked) Vault.purgeOpenCache(this)
         when {
             !Vault.isSetUp(this) -> setupScreen()
             Vault.unlocked -> opened()
@@ -95,7 +96,7 @@ class VaultActivity : Activity() {
 
     override fun onDestroy() {
         super.onDestroy()
-        if (!isChangingConfigurations && !openingOther) Vault.master = null
+        if (!isChangingConfigurations && !openingOther) lockAsync()
         bg.shutdown()
     }
 
@@ -145,7 +146,7 @@ class VaultActivity : Activity() {
     private fun canBio(): Boolean {
         val km = getSystemService(KeyguardManager::class.java)
         val bm = getSystemService(BiometricManager::class.java)
-        return km.isDeviceSecure && bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL) == BiometricManager.BIOMETRIC_SUCCESS
+        return km.isDeviceSecure && bm.canAuthenticate(BiometricManager.Authenticators.BIOMETRIC_STRONG) == BiometricManager.BIOMETRIC_SUCCESS
     }
 
     private fun offerBio() {
@@ -162,22 +163,28 @@ class VaultActivity : Activity() {
         )
     }
 
-    private fun prompt(onOk: () -> Unit) {
+    private fun promptCrypto(cipher: javax.crypto.Cipher, onOk: (javax.crypto.Cipher) -> Unit) {
         val p = BiometricPrompt.Builder(this)
             .setTitle(t("Unlock the Vault", "فتح الخزنة"))
-            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG or BiometricManager.Authenticators.DEVICE_CREDENTIAL)
+            .setAllowedAuthenticators(BiometricManager.Authenticators.BIOMETRIC_STRONG)
+            .setNegativeButton(t("Use PIN", "استخدام الرمز"), mainExecutor) { _, _ -> openingOther = false }
             .build()
         openingOther = true
-        p.authenticate(CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
-            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) { openingOther = false; onOk() }
+        p.authenticate(BiometricPrompt.CryptoObject(cipher), CancellationSignal(), mainExecutor, object : BiometricPrompt.AuthenticationCallback() {
+            override fun onAuthenticationSucceeded(result: BiometricPrompt.AuthenticationResult?) {
+                openingOther = false
+                val authed = result?.cryptoObject?.cipher ?: cipher
+                onOk(authed)
+            }
             override fun onAuthenticationError(code: Int, msg: CharSequence?) { openingOther = false }
         })
     }
 
     private fun turnOnBio(then: () -> Unit) {
-        if (!Vault.prepareBioKey()) { toast(t("Set a screen lock first", "فعّل قفل الشاشة أولًا")); then(); return }
-        prompt {
-            toast(if (Vault.enableBio(this)) t("Fingerprint unlock is on", "تم تفعيل الفتح بالبصمة") else t("Could not turn on fingerprint", "تعذّر تفعيل البصمة"))
+        val cipher = Vault.prepareBioEncryptCipher()
+        if (cipher == null) { toast(t("Set a strong biometric lock first", "فعّل قفل البصمة أولًا")); then(); return }
+        promptCrypto(cipher) { authed ->
+            toast(if (Vault.enableBio(this, authed)) t("Fingerprint unlock is on", "تم تفعيل الفتح بالبصمة") else t("Could not turn on fingerprint", "تعذّر تفعيل البصمة"))
             then()
         }
     }
@@ -192,15 +199,21 @@ class VaultActivity : Activity() {
         if (bio) bioUnlock()
     }
 
-    private fun bioUnlock() = prompt {
-        if (Vault.unlockBio(this)) opened() else toast(t("Fingerprint key changed — use the PIN", "تغيّر مفتاح البصمة — استخدم الرمز"))
+    private fun bioUnlock() {
+        val cipher = Vault.prepareBioDecryptCipher(this)
+        if (cipher == null) {
+            toast(t("Fingerprint key updated — unlock with PIN once", "تم تحديث مفتاح البصمة — افتح بالرمز مرة واحدة"))
+            return
+        }
+        promptCrypto(cipher) { authed ->
+            if (Vault.unlockBio(this, authed)) opened()
+            else toast(t("Fingerprint key changed — use the PIN", "تغيّر مفتاح البصمة — استخدم الرمز"))
+        }
     }
 
     private fun pinUnlock() {
-        val until = Vault.lockoutUntil(this)
-        val now = System.currentTimeMillis()
-        if (until > now) {
-            val sec = ((until - now) / 1000L).coerceAtLeast(1L)
+        val sec = Vault.remainingLockoutSec(this)
+        if (sec > 0L) {
             toast(t("Too many tries — wait ${sec}s", "محاولات كثيرة — انتظر $sec ثانية"))
             return
         }
@@ -212,10 +225,10 @@ class VaultActivity : Activity() {
                     d.dismiss()
                     if (ok) { Vault.resetFailures(this); opened() }
                     else {
-                        val lockUntil = Vault.recordFailure(this)
-                        if (lockUntil > System.currentTimeMillis()) {
-                            val sec = ((lockUntil - System.currentTimeMillis()) / 1000L).coerceAtLeast(1L)
-                            toast(t("Wrong PIN — locked for ${sec}s", "رمز خاطئ — مقفل لمدة $sec ثانية"))
+                        Vault.recordFailure(this)
+                        val waitSec = Vault.remainingLockoutSec(this)
+                        if (waitSec > 0L) {
+                            toast(t("Wrong PIN — locked for ${waitSec}s", "رمز خاطئ — مقفل لمدة $waitSec ثانية"))
                         } else {
                             toast(t("Wrong PIN", "رمز خاطئ"))
                         }
@@ -397,8 +410,17 @@ class VaultActivity : Activity() {
             title = e.name,
             actions = listOf(
                 SahlUi.SheetAction(t("Open", "فتح"), R.drawable.ic_sahl_open_in, tint = C.GREEN) {
-                    decryptTo(e, File(Vault.openDir(this), e.id).apply { mkdirs() }.let { File(it, Fs.cleanName(e.name)) }) { f ->
-                        openingOther = true; Fs.open(this, f)
+                    val ext = e.name.substringAfterLast('.', "").lowercase()
+                    val inAppMemoryOk = ext in setOf("jpg", "jpeg", "png", "webp", "gif", "bmp", "txt", "md", "json", "xml", "csv", "log", "kt", "java", "py", "js", "html", "css", "yml", "yaml", "ini", "conf", "sh", "sql") && e.size <= 24L * 1024 * 1024
+                    if (inAppMemoryOk) {
+                        openingOther = true
+                        startActivity(Intent(this, ViewerActivity::class.java)
+                            .putExtra(ViewerActivity.EXTRA_VAULT_ID, e.id)
+                            .putExtra(ViewerActivity.EXTRA_VAULT_NAME, e.name))
+                    } else {
+                        decryptTo(e, File(Vault.openDir(this), e.id).apply { mkdirs() }.let { File(it, Fs.cleanName(e.name)) }) { f ->
+                            openingOther = true; Fs.open(this, f)
+                        }
                     }
                 },
                 SahlUi.SheetAction(t("Restore to phone", "استعادة إلى الهاتف"), R.drawable.ic_sahl_download, tint = C.TEXT) {
